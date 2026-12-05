@@ -10,7 +10,7 @@ use tokio::{
 	task::JoinSet,
 };
 
-use super::super::{RoutedDispatcher, RpcCallResult, RpcDispatcher, RpcPeer, RpcPeerConfig, RpcRouter};
+use super::super::{RpcCallResult, RpcDispatcher, RpcPeer, RpcPeerConfig, RpcRouter};
 
 /// Server configuration. The `max_connections` must be positive.
 #[derive(Debug, Clone, Copy)]
@@ -43,36 +43,34 @@ impl Drop for ClosePeerOnDrop
 }
 
 /// RPC server. Accepts connections and dispatches calls to the given router.
-pub struct RpcServer<S>
+pub struct RpcServer
 {
-	state:  Arc<S>,
-	router: Arc<RpcRouter<S>>,
+	router: Arc<RpcRouter>,
 	config: RpcServerConfig,
 }
 
-impl<S> Clone for RpcServer<S>
+impl Clone for RpcServer
 {
 	fn clone(&self) -> Self
 	{
 		Self {
-			state:  Arc::clone(&self.state),
 			router: Arc::clone(&self.router),
 			config: self.config,
 		}
 	}
 }
 
-impl<S> RpcServer<S>
+impl RpcServer
 {
-	/// Create a new server with the given state and router. The state is shared
-	/// with all connections, and the router is used to dispatch incoming calls.
-	pub fn new(state: S, router: RpcRouter<S>) -> Self { Self::from_shared(Arc::new(state), Arc::new(router)) }
+	/// Create a new server with the given router. The router and its
+	/// registered services are shared with all connections.
+	pub fn new(router: RpcRouter) -> Self { Self::from_shared(Arc::new(router)) }
 
-	/// Create a new server with the given shared state and router. The state is shared with all connections, and the router is used to dispatch incoming calls.
-	pub fn from_shared(state: Arc<S>, router: Arc<RpcRouter<S>>) -> Self
+	/// Create a new server with the given shared router.
+	/// Registered services are shared with all connections.
+	pub fn from_shared(router: Arc<RpcRouter>) -> Self
 	{
 		Self {
-			state,
 			router,
 			config: RpcServerConfig::default(),
 		}
@@ -85,10 +83,7 @@ impl<S> RpcServer<S>
 		self.config = config;
 		self
 	}
-}
 
-impl<S: Send + Sync + 'static> RpcServer<S>
-{
 	/// Attach an already-connected stream and return the peer handle. This is
 	/// useful for manually accepted streams or initiating server-side calls.
 	pub fn attach<T>(&self, stream: T) -> RpcPeer
@@ -102,11 +97,7 @@ impl<S: Send + Sync + 'static> RpcServer<S>
 	where
 		T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 	{
-		let dispatcher: Arc<dyn RpcDispatcher> = Arc::new(RoutedDispatcher::from_shared(
-			Arc::clone(&self.state),
-			Arc::clone(&self.router),
-		));
-
+		let dispatcher: Arc<dyn RpcDispatcher> = self.router.clone();
 		RpcPeer::from_stream_with_config(stream, Some(dispatcher), self.config.peer)
 	}
 
@@ -124,7 +115,7 @@ impl<S: Send + Sync + 'static> RpcServer<S>
 	/// Run a TCP server on the given address. The server will accept connections
 	/// until the returned future is dropped. Each connection is handled in a
 	/// separate task, and the `on_connect` callback is called for each new peer.
-	pub async fn serve_tcp<A, C>(&self, address: A) -> RpcCallResult<()>
+	pub async fn serve_tcp<A>(&self, address: A) -> RpcCallResult<()>
 	where
 		A: ToSocketAddrs,
 	{

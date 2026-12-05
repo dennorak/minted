@@ -1,8 +1,5 @@
-//! A single bidirectional RPC connection.
-//!
-//! Both endpoints may initiate calls and service incoming requests. The
-//! transport has one reader and one writer; handlers execute independently
-//! so a handler can call back into the remote peer without deadlocking.
+//! A bidirectional RPC peer with bounded, unidirectional binary streams.
+//! RPC requests are still independently dispatched; streams are transport resources.
 
 use std::{
 	collections::HashMap,
@@ -14,50 +11,52 @@ use std::{
 };
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use tokio::{
-	io::{AsyncRead, AsyncWrite, AsyncWriteExt},
-	sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch},
+	io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+	sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch},
 	task::JoinSet,
 };
 
+use super::{
+	RpcCallError, RpcCallResult, RpcError, RpcMessage, RpcProtocolError, RpcResult,
+	codec::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_STREAM_DATA_BYTES, RpcFrame, read_frame, write_frame},
+	stream::{RpcSink, RpcStream},
+};
 use crate::Value;
 
-use super::{
-	RpcCallError, RpcCallResult, RpcError, RpcMessage, RpcResult,
-	codec::{DEFAULT_MAX_FRAME_BYTES, read_message, write_message},
-};
-
-/// The connection-independent entry point for incoming methods.
-///
-/// `RoutedDispatcher<S>` adapts an existing `RpcRouter<S>` to this trait.
-/// The generated server adapters can eventually implement this too.
+/// A dispatcher for incoming RPC requests and notifications. The dispatcher is called on a background task, so it must be thread-safe.
 #[async_trait]
 pub trait RpcDispatcher: Send + Sync
 {
-	/// Dispatch an incoming request or notification. The `context` can be used
-	/// to initiate reverse calls on the same connection. The `method` is the
-	/// requested method name, and `params` is the Minted value sent by the
-	/// remote peer. The result is sent back to the caller if this was a request.
+	/// Dispatch an incoming RPC request or notification. The dispatcher is called on a background task, so it must be thread-safe.
 	async fn dispatch(&self, context: &RpcContext, method: &str, params: &Value) -> RpcResult;
 }
 
-/// Configuration for a single RPC connection. The default is suitable for
-/// most applications.
+/// Configuration for an RPC peer. This is a simple struct with no validation; use `RpcPeerConfig::validate()` to check the values.
 #[derive(Debug, Clone, Copy)]
 pub struct RpcPeerConfig
 {
-	/// Maximum size of a frame, excluding its four-byte length prefix.
-	pub max_frame_bytes:       usize,
-	/// Bounded queue shared by responses, requests and notifications.
-	pub outbound_capacity:     usize,
-	/// Limit on simultaneous incoming request/notification handlers.
-	pub max_in_flight:         usize,
-	/// Limit on locally initiated requests awaiting a response.
-	pub max_pending_requests:  usize,
-	/// Capacity of the optional notification observer channel.
-	pub notification_capacity: usize,
-	/// Capacity of the local diagnostic event channel.
-	pub event_capacity:        usize,
+	/// Maximum raw bytes per frame, including the frame header. This is a hard limit; frames larger than this will be rejected with a protocol error.
+	pub max_frame_bytes:        usize,
+	/// Capacity of the outbound control queue. This is a semaphore limit, not a queue; if the limit is reached, new requests will be rejected with a resource-exhausted error.
+	pub outbound_capacity:      usize,
+	/// Maximum number of in-flight requests. This is a semaphore limit, not a queue; if the limit is reached, new requests will be rejected with a resource-exhausted error.
+	pub max_in_flight:          usize,
+	/// Maximum number of pending requests. This is a semaphore limit, not a queue; if the limit is reached, new requests will be rejected with a resource-exhausted error.
+	pub max_pending_requests:   usize,
+	/// Capacity of the notification queue. Notifications are not acknowledged, so this is a best-effort queue.
+	pub notification_capacity:  usize,
+	/// Capacity of the event queue.
+	pub event_capacity:         usize,
+	/// Max raw bytes per StreamData frame; each is sent as a separate bounded frame.
+	pub max_stream_data_bytes:  usize,
+	/// Per-stream receive credits, measured in frames (not bytes).
+	pub stream_window_frames:   usize,
+	/// Capacity of the shared binary frame queue. Data queue is separate from RPC.
+	pub outbound_data_capacity: usize,
+	/// Maximum simultaneous inbound and outbound streams, each direction.
+	pub max_streams:            usize,
 }
 
 impl Default for RpcPeerConfig
@@ -65,12 +64,16 @@ impl Default for RpcPeerConfig
 	fn default() -> Self
 	{
 		Self {
-			max_frame_bytes:       DEFAULT_MAX_FRAME_BYTES,
-			outbound_capacity:     128,
-			max_in_flight:         64,
-			max_pending_requests:  1024,
-			notification_capacity: 128,
-			event_capacity:        128,
+			max_frame_bytes:        DEFAULT_MAX_FRAME_BYTES,
+			outbound_capacity:      128,
+			max_in_flight:          64,
+			max_pending_requests:   1024,
+			notification_capacity:  128,
+			event_capacity:         128,
+			max_stream_data_bytes:  DEFAULT_MAX_STREAM_DATA_BYTES,
+			stream_window_frames:   8,
+			outbound_data_capacity: 32,
+			max_streams:            128,
 		}
 	}
 }
@@ -79,52 +82,53 @@ impl RpcPeerConfig
 {
 	fn validate(self)
 	{
-		assert!(self.max_frame_bytes > 0, "max_frame_bytes must be positive");
-		assert!(self.outbound_capacity > 0, "outbound_capacity must be positive");
-		assert!(self.max_in_flight > 0, "max_in_flight must be positive");
-		assert!(self.max_pending_requests > 0, "max_pending_requests must be positive");
-		assert!(self.notification_capacity > 0, "notification_capacity must be positive");
-		assert!(self.event_capacity > 0, "event_capacity must be positive");
+		assert!(self.max_frame_bytes > 0);
+		assert!(self.outbound_capacity > 0);
+		assert!(self.max_in_flight > 0);
+		assert!(self.max_pending_requests > 0);
+		assert!(self.notification_capacity > 0);
+		assert!(self.event_capacity > 0);
+		assert!(self.max_stream_data_bytes > 0);
+		assert!(self.max_stream_data_bytes <= self.max_frame_bytes.saturating_sub(10));
+		assert!(self.stream_window_frames > 0 && self.stream_window_frames <= u32::MAX as usize);
+		assert!(self.outbound_data_capacity > 0);
+		assert!(self.max_streams > 0);
 	}
 }
 
-/// A notification received from the remote peer. Notifications are never
+/// A notification sent by the remote peer. Notifications are not acknowledged.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RpcNotification
 {
-	/// The name of the method to invoke.
+	/// The method name of the notification.
 	pub method: String,
-	/// The parameters to pass to the method.
+	/// The parameters of the notification.
 	pub params: Value,
 }
 
-/// Local events are never sent on the wire. Broadcast receivers may lag.
+/// An event generated by the local peer, such as a notification failure or connection error.
 #[derive(Debug, Clone)]
 pub enum RpcPeerEvent
 {
-	/// A notification handler returned an error. The notification is still
-	/// observable via `subscribe_notifications()`.
+	/// A notification was dropped because the dispatcher returned an error.
 	NotificationFailed
 	{
-		/// The name of the method that failed.
+		/// The method name of the dropped notification.
 		method: String,
-		/// The error that occurred.
+		/// The error returned by the dispatcher.
 		error:  RpcError,
 	},
-	/// A notification was dropped because the handler queue was full. The
-	/// notification is still observable via `subscribe_notifications()`.
+	/// A notification was dropped because the dispatcher was busy and the notification queue was full.
 	NotificationDropped
 	{
-		/// The name of the method that was dropped.
+		/// The method name of the dropped notification.
 		method: String,
 	},
-	/// The connection was closed or an I/O error occurred. All pending calls
-	/// are cancelled, and the peer is no longer usable.
+	/// An error occurred in the connection.
 	ConnectionError(String),
 }
 
-/// A weak per-request connection handle. Does not keep the connection alive
-/// and can safely be passed to handlers for reverse calls.
+/// A context for dispatching RPC requests and notifications. The context is valid only while the peer is alive.
 #[derive(Clone)]
 pub struct RpcContext
 {
@@ -133,6 +137,7 @@ pub struct RpcContext
 
 impl RpcContext
 {
+	/// Create a new RPC context from a peer inner reference. The context is valid only while the peer is alive.
 	fn new(inner: &Arc<PeerInner>) -> Self
 	{
 		Self {
@@ -140,7 +145,7 @@ impl RpcContext
 		}
 	}
 
-	/// Obtain a cheap, owned peer handle, if the connection is still open.
+	/// Get a peer handle for making RPC calls and sending notifications. The peer handle is valid only while the context is alive.
 	pub fn peer(&self) -> RpcCallResult<RpcPeer>
 	{
 		let inner = self.inner.upgrade().ok_or(RpcCallError::ConnectionClosed)?;
@@ -152,41 +157,83 @@ impl RpcContext
 		Ok(RpcPeer { inner })
 	}
 
-	/// Issue a request. Responses may arrive in any order. Dropping this
-	/// future removes the pending entry but cannot undo a sent request.
+	/// Call a remote function by name and tuple params
 	pub async fn call(&self, method: impl Into<String>, params: Value) -> RpcCallResult
 	{
 		self.peer()?.call(method, params).await
 	}
 
-	/// Send a notification. Success means accepted into the outgoing queue, not delivered.
+	/// Send a notification to the remote peer. Notifications are not acknowledged.
 	pub async fn notify(&self, method: impl Into<String>, params: Value) -> RpcCallResult<()>
 	{
 		self.peer()?.notify(method, params).await
 	}
 }
 
-/// Cheap cloneable handle to a full-duplex RPC connection.
-///
-/// I/O tasks are started when the peer is created; there must be an active
-/// Tokio runtime. Dropping the last owned handle closes the connection.
-/// `RpcContext` deliberately holds only a `Weak` reference.
+/// A bidirectional RPC peer with bounded, unidirectional binary streams.
 pub struct RpcPeer
 {
 	inner: Arc<PeerInner>,
 }
 
+/// A pending inbound stream. One stream is one direction of bytes.
+/// Stream IDs belong to the *sender's* namespace, so both endpoints may use ID=1.
+pub(super) struct IncomingState
+{
+	pub(super) tx:             Mutex<Option<mpsc::Sender<Bytes>>>,
+	pub(super) rx:             Mutex<Option<mpsc::Receiver<Bytes>>>,
+	pub(super) allowed_frames: AtomicUsize,
+	pub(super) claimed:        AtomicBool,
+	pub(super) ended:          AtomicBool,
+}
+
+impl IncomingState
+{
+	fn new(window_frames: usize) -> Self
+	{
+		let (tx, rx) = mpsc::channel(window_frames);
+		Self {
+			tx:             Mutex::new(Some(tx)),
+			rx:             Mutex::new(Some(rx)),
+			allowed_frames: AtomicUsize::new(0),
+			claimed:        AtomicBool::new(false),
+			ended:          AtomicBool::new(false),
+		}
+	}
+}
+
+pub(super) struct OutgoingState
+{
+	credit: Semaphore,
+}
+
+impl OutgoingState
+{
+	fn new() -> Self
+	{
+		Self {
+			credit: Semaphore::new(0),
+		}
+	}
+}
+
 struct PeerInner
 {
-	owner_count:   AtomicUsize,
-	next_id:       AtomicU64,
-	pending:       Mutex<HashMap<u64, oneshot::Sender<RpcCallResult>>>,
-	pending_slots: Arc<Semaphore>,
-	outgoing:      mpsc::Sender<RpcMessage>,
-	notifications: broadcast::Sender<RpcNotification>,
-	events:        broadcast::Sender<RpcPeerEvent>,
-	shutdown:      watch::Sender<bool>,
-	closed:        AtomicBool,
+	owner_count:      AtomicUsize,
+	next_id:          AtomicU64,
+	pending:          Mutex<HashMap<u64, oneshot::Sender<RpcCallResult>>>,
+	pending_slots:    Arc<Semaphore>,
+	outgoing_control: mpsc::Sender<RpcFrame>,
+	outgoing_data:    mpsc::Sender<RpcFrame>,
+	next_stream_id:   AtomicU64,
+	incoming_streams: Mutex<HashMap<u64, Arc<IncomingState>>>,
+	outgoing_streams: Mutex<HashMap<u64, Arc<OutgoingState>>>,
+	incoming_notify:  Notify,
+	config:           RpcPeerConfig,
+	notifications:    broadcast::Sender<RpcNotification>,
+	events:           broadcast::Sender<RpcPeerEvent>,
+	shutdown:         watch::Sender<bool>,
+	closed:           AtomicBool,
 }
 
 impl PeerInner
@@ -196,49 +243,185 @@ impl PeerInner
 		if !self.closed.swap(true, Ordering::AcqRel)
 		{
 			self.pending_slots.close();
-			self.pending.lock().expect("RPC pending mutex poisoned").clear();
+			self.pending.lock().expect("pending poisoned").clear();
+			for state in self.outgoing_streams.lock().expect("outgoing poisoned").values()
+			{
+				state.credit.close();
+			}
+			self.outgoing_streams.lock().expect("outgoing poisoned").clear();
+			self.incoming_streams.lock().expect("incoming poisoned").clear();
+			self.incoming_notify.notify_waiters();
 			self.shutdown.send_replace(true);
 		}
 	}
 
 	fn complete(&self, id: u64, result: RpcResult)
 	{
-		let sender = self.pending.lock().expect("RPC pending mutex poisoned").remove(&id);
-		if let Some(sender) = sender
+		if let Some(sender) = self.remove_pending(id)
 		{
 			let _ = sender.send(result.map_err(RpcCallError::Remote));
 		}
-		// Unknown IDs can be responses to calls cancelled by their caller.
 	}
 
 	fn event(&self, event: RpcPeerEvent) { let _ = self.events.send(event); }
+
+	/// IMPORTANT: never block the one and only connection reader waiting on a stream.
+	fn handle_stream_frame(&self, frame: RpcFrame) -> RpcCallResult<()>
+	{
+		match frame
+		{
+			RpcFrame::StreamOpen { id } =>
+			{
+				if id == 0
+				{
+					return Err(protocol_error("stream ID zero"));
+				}
+				let mut streams = self.incoming_streams.lock().expect("incoming poisoned");
+				if streams.contains_key(&id)
+				{
+					return Err(protocol_error("duplicate stream ID"));
+				}
+				if streams.len() >= self.config.max_streams
+				{
+					// Reject just this stream; do not tear down the whole connection.
+					self.outgoing_control
+						.try_send(RpcFrame::StreamReset { id, from_sender: false })
+						.map_err(|_| RpcCallError::ConnectionClosed)?;
+					return Ok(());
+				}
+				streams.insert(id, Arc::new(IncomingState::new(self.config.stream_window_frames)));
+				drop(streams);
+				self.incoming_notify.notify_waiters();
+			}
+			RpcFrame::StreamData { id, data } =>
+			{
+				let state = self
+					.incoming_streams
+					.lock()
+					.expect("incoming poisoned")
+					.get(&id)
+					.cloned();
+				if let Some(state) = state
+				{
+					if state.ended.load(Ordering::Acquire)
+					{
+						return Err(protocol_error("data after end"));
+					}
+					if state
+						.allowed_frames
+						.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+						.is_err()
+					{
+						return Err(protocol_error("stream receive window exceeded"));
+					}
+					let tx = state.tx.lock().expect("stream tx poisoned").clone();
+					if let Some(tx) = tx
+					{
+						tx.try_send(data)
+							.map_err(|_| protocol_error("stream receive buffer overflow"))?;
+					}
+				}
+				// Ignore late frames for a locally reset stream.
+			}
+			RpcFrame::StreamEnd { id } =>
+			{
+				let mut streams = self.incoming_streams.lock().expect("incoming poisoned");
+				if let Some(state) = streams.get(&id)
+				{
+					state.ended.store(true, Ordering::Release);
+					state.tx.lock().expect("stream tx poisoned").take();
+					if state.claimed.load(Ordering::Acquire)
+					{
+						streams.remove(&id);
+					}
+				}
+			}
+			RpcFrame::StreamReset { id, from_sender } =>
+			{
+				if from_sender
+				{
+					// Keep unclaimed, reset streams until accept_stream() can observe EOF.
+					// Otherwise a reset queued before the descriptor RPC response could
+					// make accept_stream(id) wait forever for a deleted stream.
+					let mut streams = self.incoming_streams.lock().expect("incoming poisoned");
+					if let Some(state) = streams.get(&id).cloned()
+					{
+						state.ended.store(true, Ordering::Release);
+						state.tx.lock().expect("stream tx poisoned").take();
+						if state.claimed.load(Ordering::Acquire)
+						{
+							streams.remove(&id);
+						}
+					}
+				}
+				else if let Some(state) = self.remove_outgoing(id)
+				{
+					// Receiver cancelled -> wake our sender, including if it lacks credit.
+					state.credit.close();
+				}
+				self.incoming_notify.notify_waiters();
+			}
+			RpcFrame::StreamWindow { id, frames } =>
+			{
+				if frames == 0 || frames as usize > self.config.stream_window_frames
+				{
+					return Err(protocol_error("invalid stream credit"));
+				}
+				let state = self
+					.outgoing_streams
+					.lock()
+					.expect("outgoing poisoned")
+					.get(&id)
+					.cloned();
+				if let Some(state) = state &&
+					!state.credit.is_closed()
+				{
+					if state.credit.available_permits().saturating_add(frames as usize) >
+						self.config.stream_window_frames
+					{
+						return Err(protocol_error("stream credit exceeds configured window"));
+					}
+					state.credit.add_permits(frames as usize);
+				}
+			}
+			RpcFrame::Message(_) => unreachable!("RPC frame handled by read_loop"),
+		}
+		Ok(())
+	}
+
+	fn remove_incoming(&self, id: u64) -> Option<Arc<IncomingState>>
+	{
+		self.incoming_streams.lock().expect("incoming poisoned").remove(&id)
+	}
+
+	fn remove_outgoing(&self, id: u64) -> Option<Arc<OutgoingState>>
+	{
+		self.outgoing_streams.lock().expect("outgoing poisoned").remove(&id)
+	}
+
+	fn remove_pending(&self, id: u64) -> Option<oneshot::Sender<RpcCallResult>>
+	{
+		self.pending.lock().expect("pending poisoned").remove(&id)
+	}
 }
 
-/// Removes its request from the pending table when a call times out or is
-/// cancelled, and releases its pending-request capacity permit.
+fn protocol_error(description: &'static str) -> RpcCallError { RpcProtocolError::InvalidMessage(description).into() }
+
+/// Remove the in-flight pending request when its caller is cancelled.
 struct PendingGuard
 {
 	inner:   Arc<PeerInner>,
 	id:      u64,
 	_permit: OwnedSemaphorePermit,
 }
-
 impl Drop for PendingGuard
 {
-	fn drop(&mut self)
-	{
-		self.inner
-			.pending
-			.lock()
-			.expect("RPC pending mutex poisoned")
-			.remove(&self.id);
-	}
+	fn drop(&mut self) { self.inner.remove_pending(self.id); }
 }
 
 impl RpcPeer
 {
-	/// Start a peer without registered incoming methods. Incoming requests
-	/// receive METHOD_NOT_FOUND; notifications remain observable.
+	/// Create a new RPC peer from an existing stream, with default configuration.
 	pub fn from_stream<T>(stream: T) -> Self
 	where
 		T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -246,8 +429,7 @@ impl RpcPeer
 		Self::from_stream_with_config(stream, None, RpcPeerConfig::default())
 	}
 
-	/// Start a peer without registered incoming methods. Incoming requests
-	/// receive METHOD_NOT_FOUND; notifications remain observable.
+	/// Create a new RPC peer from an existing stream, with a dispatcher for incoming requests and default configuration.
 	pub fn from_stream_with_dispatcher<T>(stream: T, dispatcher: Arc<dyn RpcDispatcher>) -> Self
 	where
 		T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -255,8 +437,7 @@ impl RpcPeer
 		Self::from_stream_with_config(stream, Some(dispatcher), RpcPeerConfig::default())
 	}
 
-	/// Start a peer without registered incoming methods. Incoming requests
-	/// receive METHOD_NOT_FOUND; notifications remain observable.
+	/// Create a new RPC peer from an existing stream, with a custom configuration.
 	pub fn from_stream_with_config<T>(
 		stream: T,
 		dispatcher: Option<Arc<dyn RpcDispatcher>>,
@@ -268,7 +449,7 @@ impl RpcPeer
 		Self::from_stream_with_shared_codec(stream, dispatcher, config)
 	}
 
-	/// Avoids recreating the codec per accepted server connection.
+	/// Create a new RPC peer from an existing stream, with a custom configuration and shared codec.
 	pub(crate) fn from_stream_with_shared_codec<T>(
 		stream: T,
 		dispatcher: Option<Arc<dyn RpcDispatcher>>,
@@ -278,44 +459,270 @@ impl RpcPeer
 		T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 	{
 		config.validate();
-		let (outgoing, outgoing_rx) = mpsc::channel(config.outbound_capacity);
+		let (outgoing_control, control_rx) = mpsc::channel(config.outbound_capacity);
+		let (outgoing_data, data_rx) = mpsc::channel(config.outbound_data_capacity);
 		let (notifications, _) = broadcast::channel(config.notification_capacity);
 		let (events, _) = broadcast::channel(config.event_capacity);
 		let (shutdown, _) = watch::channel(false);
-
 		let inner = Arc::new(PeerInner {
 			owner_count: AtomicUsize::new(1),
 			next_id: AtomicU64::new(1),
 			pending: Mutex::new(HashMap::new()),
 			pending_slots: Arc::new(Semaphore::new(config.max_pending_requests)),
-			outgoing,
+			outgoing_control,
+			outgoing_data,
+			next_stream_id: AtomicU64::new(1),
+			incoming_streams: Mutex::new(HashMap::new()),
+			outgoing_streams: Mutex::new(HashMap::new()),
+			incoming_notify: Notify::new(),
+			config,
 			notifications,
 			events,
 			shutdown,
 			closed: AtomicBool::new(false),
 		});
-
 		let (reader, writer) = tokio::io::split(stream);
 		tokio::spawn(read_loop(reader, Arc::clone(&inner), dispatcher, config));
-		tokio::spawn(write_loop(writer, Arc::clone(&inner), outgoing_rx, config));
-
+		tokio::spawn(write_loop(writer, Arc::clone(&inner), control_rx, data_rx, config));
 		Self { inner }
 	}
 
-	/// Issue a request. Responses may arrive in any order. Dropping this
-	/// future removes the pending entry but cannot undo a sent request.
-	#[allow(
-		clippy::significant_drop_tightening,
-		reason = "The semaphore permit must remain held for the lifetime of the pending RPC call"
-	)]
+	/// Open an outgoing unidirectional byte stream.
+	/// Advertises the stream; the first write waits for the remote side to accept it.
+	pub async fn open_sink(&self) -> RpcCallResult<RpcSink>
+	{
+		if self.is_closed()
+		{
+			return Err(RpcCallError::ConnectionClosed);
+		}
+		let id = self.inner.next_stream_id.fetch_add(1, Ordering::Relaxed);
+		if id == 0
+		{
+			self.close();
+			return Err(RpcCallError::ConnectionClosed);
+		}
+		let state = Arc::new(OutgoingState::new());
+		{
+			let mut streams = self.inner.outgoing_streams.lock().expect("outgoing poisoned");
+			if streams.len() >= self.inner.config.max_streams
+			{
+				return Err(protocol_error("too many outgoing streams"));
+			}
+			streams.insert(id, Arc::clone(&state));
+		}
+		if self
+			.inner
+			.outgoing_control
+			.send(RpcFrame::StreamOpen { id })
+			.await
+			.is_err()
+		{
+			self.inner
+				.outgoing_streams
+				.lock()
+				.expect("outgoing poisoned")
+				.remove(&id);
+			return Err(RpcCallError::ConnectionClosed);
+		}
+		let (application, mut transport) = tokio::io::duplex(self.inner.config.max_stream_data_bytes);
+		let (done_tx, done_rx) = oneshot::channel();
+		let inner = Arc::clone(&self.inner);
+		tokio::spawn(async move {
+			let mut shutdown = inner.shutdown.subscribe();
+			let mut buffer = vec![0u8; inner.config.max_stream_data_bytes];
+			let result: RpcCallResult<()> = async {
+				loop
+				{
+					let n = tokio::select! {
+						_ = shutdown.changed() => break Err(RpcCallError::ConnectionClosed),
+						n = transport.read(&mut buffer) => n.map_err(RpcCallError::from)?,
+					};
+					if n == 0
+					{
+						// Must go in data queue, behind all previous StreamData frames.
+						break inner
+							.outgoing_data
+							.send(RpcFrame::StreamEnd { id })
+							.await
+							.map_err(|_| RpcCallError::ConnectionClosed);
+					}
+					tokio::select! {
+						_ = shutdown.changed() => {
+							break Err(RpcCallError::ConnectionClosed);
+						}
+						p = state.credit.acquire() => {
+							p.map_err(|_| protocol_error("stream reset"))?.forget();
+						}
+					}
+					let frame = RpcFrame::StreamData {
+						id,
+						data: Bytes::copy_from_slice(&buffer[..n]),
+					};
+					tokio::select! {
+						_ = shutdown.changed() => break Err(RpcCallError::ConnectionClosed),
+						r = inner.outgoing_data.send(frame) => {
+							if r.is_err() { break Err(RpcCallError::ConnectionClosed); }
+						}
+					}
+				}
+			}
+			.await;
+			inner.outgoing_streams.lock().expect("outgoing poisoned").remove(&id);
+			let _ = done_tx.send(result);
+		});
+		Ok(RpcSink::new(id, application, done_rx, self.clone()))
+	}
+
+	/// Wait for a previously advertised inbound stream and claim it exactly once.
+	/// Normally its ID comes from an ordinary RPC response.
+	pub async fn accept_stream(&self, id: u64) -> RpcCallResult<RpcStream>
+	{
+		if id == 0
+		{
+			return Err(protocol_error("stream ID zero"));
+		}
+		let mut shutdown = self.inner.shutdown.subscribe();
+		loop
+		{
+			let notified = self.inner.incoming_notify.notified();
+			tokio::pin!(notified);
+			notified.as_mut().enable(); // avoid lost wakeups between lookup and await
+			let state = self
+				.inner
+				.incoming_streams
+				.lock()
+				.expect("incoming poisoned")
+				.get(&id)
+				.cloned();
+			if let Some(state) = state
+			{
+				let rx = state
+					.rx
+					.lock()
+					.expect("stream rx poisoned")
+					.take()
+					.ok_or_else(|| protocol_error("stream already accepted"))?;
+				state.claimed.store(true, Ordering::Release);
+				let (application, mut transport) = tokio::io::duplex(self.inner.config.max_stream_data_bytes);
+				let inner = Arc::clone(&self.inner);
+				let state_for_pump = Arc::clone(&state);
+				tokio::spawn(async move {
+					let mut shutdown = inner.shutdown.subscribe();
+					let mut rx = rx;
+					loop
+					{
+						let next = tokio::select! {
+							_ = shutdown.changed() => break,
+							next = rx.recv() => next,
+						};
+						let Some(data) = next
+						else
+						{
+							break;
+						};
+						let written = tokio::select! {
+							_ = shutdown.changed() => break,
+							result = transport.write_all(&data) => result,
+						};
+						if written.is_err()
+						{
+							break;
+						}
+						// Replenish one frame of credit only after moving the frame into
+						// the bounded duplex buffer (or directly into the consumer).
+						state_for_pump.allowed_frames.fetch_add(1, Ordering::AcqRel);
+						if inner
+							.outgoing_control
+							.send(RpcFrame::StreamWindow { id, frames: 1 })
+							.await
+							.is_err()
+						{
+							break;
+						}
+					}
+					let _ = transport.shutdown().await;
+				});
+				// The stream may have ended without sending bytes. In that case
+				// leave the ended registry entry long enough to be claimed.
+				if state.ended.load(Ordering::Acquire)
+				{
+					self.inner
+						.incoming_streams
+						.lock()
+						.expect("incoming poisoned")
+						.remove(&id);
+				}
+				else
+				{
+					state
+						.allowed_frames
+						.store(self.inner.config.stream_window_frames, Ordering::Release);
+					self.inner
+						.outgoing_control
+						.send(RpcFrame::StreamWindow {
+							id,
+							frames: self.inner.config.stream_window_frames as u32,
+						})
+						.await
+						.map_err(|_| RpcCallError::ConnectionClosed)?;
+				}
+				return Ok(RpcStream::new(id, application, self.clone(), state));
+			}
+			if self.is_closed()
+			{
+				return Err(RpcCallError::ConnectionClosed);
+			}
+			tokio::select! {
+				_ = notified => {},
+				_ = shutdown.changed() => return Err(RpcCallError::ConnectionClosed),
+			}
+		}
+	}
+
+	/// Nonblocking reset used by stream Drop (and available to internal users).
+	pub(crate) fn reset_stream(&self, id: u64, from_sender: bool)
+	{
+		if from_sender
+		{
+			if let Some(state) = self.inner.remove_outgoing(id)
+			{
+				state.credit.close();
+			}
+		}
+		else if let Some(state) = self.inner.remove_incoming(id)
+		{
+			state.ended.store(true, Ordering::Release);
+			state.tx.lock().expect("stream tx poisoned").take();
+		}
+		if self.is_closed()
+		{
+			return;
+		}
+		let tx = self.inner.outgoing_control.clone();
+		let frame = RpcFrame::StreamReset { id, from_sender };
+		match tx.try_send(frame)
+		{
+			Ok(()) =>
+			{}
+			Err(mpsc::error::TrySendError::Full(frame)) =>
+			{
+				tokio::spawn(async move {
+					let _ = tx.send(frame).await;
+				});
+			}
+			Err(mpsc::error::TrySendError::Closed(_)) =>
+			{}
+		}
+	}
+
+	/// Call a remote function by name and tuple params
+	#[allow(clippy::significant_drop_tightening)]
 	pub async fn call(&self, method: impl Into<String>, params: Value) -> RpcCallResult
 	{
 		if self.is_closed()
 		{
 			return Err(RpcCallError::ConnectionClosed);
 		}
-
-		// Bound the pending table as well as the outgoing channel.
 		let permit = Arc::clone(&self.inner.pending_slots)
 			.acquire_owned()
 			.await
@@ -324,19 +731,14 @@ impl RpcPeer
 		{
 			return Err(RpcCallError::ConnectionClosed);
 		}
-
 		let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
 		if id == 0
 		{
-			self.close(); // Refuse to reuse request IDs after wraparound.
+			self.close();
 			return Err(RpcCallError::ConnectionClosed);
 		}
 		let (tx, rx) = oneshot::channel();
-		self.inner
-			.pending
-			.lock()
-			.expect("RPC pending mutex poisoned")
-			.insert(id, tx);
+		self.inner.pending.lock().expect("pending poisoned").insert(id, tx);
 		let _registration = PendingGuard {
 			inner: Arc::clone(&self.inner),
 			id,
@@ -346,21 +748,19 @@ impl RpcPeer
 		{
 			return Err(RpcCallError::ConnectionClosed);
 		}
-
 		self.inner
-			.outgoing
-			.send(RpcMessage::Request {
+			.outgoing_control
+			.send(RpcFrame::Message(RpcMessage::Request {
 				id,
 				method: method.into(),
 				params,
-			})
+			}))
 			.await
 			.map_err(|_| RpcCallError::ConnectionClosed)?;
-
 		rx.await.map_err(|_| RpcCallError::ConnectionClosed)?
 	}
 
-	/// A local timeout does not mean the remote handler was cancelled.
+	/// Call a remote function by name and tuple params, with a timeout
 	pub async fn call_timeout(&self, method: impl Into<String>, params: Value, duration: Duration) -> RpcCallResult
 	{
 		tokio::time::timeout(duration, self.call(method, params))
@@ -368,7 +768,7 @@ impl RpcPeer
 			.map_err(|_| RpcCallError::Timeout)?
 	}
 
-	/// Success means accepted into the outgoing queue, not delivered.
+	/// Send a notification to the remote peer. Notifications are not acknowledged.
 	pub async fn notify(&self, method: impl Into<String>, params: Value) -> RpcCallResult<()>
 	{
 		if self.is_closed()
@@ -376,34 +776,27 @@ impl RpcPeer
 			return Err(RpcCallError::ConnectionClosed);
 		}
 		self.inner
-			.outgoing
-			.send(RpcMessage::Notification {
+			.outgoing_control
+			.send(RpcFrame::Message(RpcMessage::Notification {
 				method: method.into(),
 				params,
-			})
+			}))
 			.await
 			.map_err(|_| RpcCallError::ConnectionClosed)
 	}
 
-	/// Observe incoming notifications independent of router dispatch.
+	/// Subscribe to notifications sent by the remote peer. Notifications are not acknowledged.
 	pub fn subscribe_notifications(&self) -> broadcast::Receiver<RpcNotification>
 	{
 		self.inner.notifications.subscribe()
 	}
-
-	/// Observe notification failures, overload drops, and connection errors.
+	/// Subscribe to events generated by the local peer, such as notification failures and connection errors.
 	pub fn subscribe_events(&self) -> broadcast::Receiver<RpcPeerEvent> { self.inner.events.subscribe() }
-
-	/// Returns true if the connection is closed or closing. This is a cheap
-	/// check that does not guarantee that a subsequent call will succeed.
+	/// Check if the peer has been closed. This is a nonblocking check; the peer may close immediately after this returns.
 	pub fn is_closed(&self) -> bool { self.inner.closed.load(Ordering::Acquire) }
-
-	/// Close the connection and cancel all pending calls. The peer may still be
-	/// used to observe notifications and events until all handles are dropped.
+	/// Close the peer. This will cancel all pending calls and close all streams.
 	pub fn close(&self) { self.inner.close(); }
-
-	/// Wait for the connection to close and all handlers to exit. This is
-	/// useful for tests that want to ensure that all tasks have completed.
+	/// Wait for the peer to be closed. This will return immediately if the peer is already closed.
 	pub async fn wait_closed(&self)
 	{
 		let mut rx = self.inner.shutdown.subscribe();
@@ -428,7 +821,6 @@ impl Clone for RpcPeer
 		}
 	}
 }
-
 impl Drop for RpcPeer
 {
 	fn drop(&mut self)
@@ -451,10 +843,8 @@ async fn read_loop<R>(
 	let capacity = Arc::new(Semaphore::new(config.max_in_flight));
 	let mut handlers = JoinSet::<()>::new();
 	let mut shutdown = inner.shutdown.subscribe();
-
 	let outcome: RpcCallResult<()> = loop
 	{
-		// Reap without cancelling a partially consumed read_exact().
 		while let Some(done) = handlers.try_join_next()
 		{
 			if let Err(error) = done
@@ -464,19 +854,29 @@ async fn read_loop<R>(
 				)));
 			}
 		}
-
+		// Only cancelled when closing the connection, never to service other work.
 		let next = tokio::select! {
 			_ = shutdown.changed() => break Ok(()),
-			frame = read_message(&mut reader, config.max_frame_bytes) => frame,
+			frame = read_frame(&mut reader, config.max_frame_bytes, config.max_stream_data_bytes) => frame,
 		};
-		// `read_message` is only cancelled when this reader task exits.
-		let message = match next
+		let frame = match next
 		{
-			Ok(Some(message)) => message,
+			Ok(Some(frame)) => frame,
 			Ok(None) => break Ok(()),
 			Err(error) => break Err(error),
 		};
-
+		let message = match frame
+		{
+			RpcFrame::Message(message) => message,
+			other =>
+			{
+				if let Err(error) = inner.handle_stream_frame(other)
+				{
+					break Err(error);
+				}
+				continue;
+			}
+		};
 		match message
 		{
 			RpcMessage::Response { id, result } => inner.complete(id, result),
@@ -487,13 +887,12 @@ async fn read_loop<R>(
 					Ok(permit) => permit,
 					Err(_) =>
 					{
-						// Never wait for a handler permit in the reader: an
-						// active handler may itself be waiting for a callback.
-						let rejected = RpcMessage::Response {
+						// Never wait for a permit in the reader: reverse RPC would deadlock.
+						let rejected = RpcFrame::Message(RpcMessage::Response {
 							id,
 							result: Err(RpcError::resource_exhausted()),
-						};
-						if inner.outgoing.try_send(rejected).is_err()
+						});
+						if inner.outgoing_control.try_send(rejected).is_err()
 						{
 							break Err(RpcCallError::ConnectionClosed);
 						}
@@ -502,7 +901,7 @@ async fn read_loop<R>(
 				};
 				let dispatcher = dispatcher.clone();
 				let context = RpcContext::new(&inner);
-				let tx = inner.outgoing.clone();
+				let tx = inner.outgoing_control.clone();
 				handlers.spawn(async move {
 					let _permit = permit;
 					let result = match dispatcher
@@ -510,7 +909,7 @@ async fn read_loop<R>(
 						Some(dispatcher) => dispatcher.dispatch(&context, &method, &params).await,
 						None => Err(RpcError::method_not_found(&method)),
 					};
-					let _ = tx.send(RpcMessage::Response { id, result }).await;
+					let _ = tx.send(RpcFrame::Message(RpcMessage::Response { id, result })).await;
 				});
 			}
 			RpcMessage::Notification { method, params } =>
@@ -545,7 +944,6 @@ async fn read_loop<R>(
 			}
 		}
 	};
-
 	if let Err(error) = outcome
 	{
 		inner.event(RpcPeerEvent::ConnectionError(error.to_string()));
@@ -559,33 +957,72 @@ async fn read_loop<R>(
 async fn write_loop<W>(
 	mut writer: W,
 	inner: Arc<PeerInner>,
-	mut outgoing: mpsc::Receiver<RpcMessage>,
+	mut control: mpsc::Receiver<RpcFrame>,
+	mut data: mpsc::Receiver<RpcFrame>,
 	config: RpcPeerConfig,
 ) where
 	W: AsyncWrite + Unpin,
 {
 	let mut shutdown = inner.shutdown.subscribe();
+	let mut control_streak = 0usize;
 	let outcome: RpcCallResult<()> = loop
 	{
-		let next = tokio::select! {
-			_ = shutdown.changed() => break Ok(()),
-			next = outgoing.recv() => next,
+		// Control frames get priority, but at most eight in a row if data is ready.
+		let next = if control_streak < 8
+		{
+			tokio::select! {
+				biased;
+				_ = shutdown.changed() => break Ok(()),
+				Some(frame) = control.recv() => Some(frame),
+				Some(frame) = data.recv() => Some(frame),
+				else => None,
+			}
+		}
+		else
+		{
+			tokio::select! {
+				biased;
+				_ = shutdown.changed() => break Ok(()),
+				Some(frame) = data.recv() => Some(frame),
+				Some(frame) = control.recv() => Some(frame),
+				else => None,
+			}
 		};
-		let Some(message) = next
+		let Some(frame) = next
 		else
 		{
 			break Ok(());
 		};
+		if matches!(frame, RpcFrame::StreamData { .. } | RpcFrame::StreamEnd { .. })
+		{
+			control_streak = 0;
+		}
+		else
+		{
+			control_streak = control_streak.saturating_add(1);
+		}
+		let should_flush = !matches!(frame, RpcFrame::StreamData { .. });
 		let result = tokio::select! {
 			_ = shutdown.changed() => break Ok(()),
-			result = write_message(&mut writer, message, config.max_frame_bytes) => result,
+			result = write_frame(&mut writer, frame, config.max_frame_bytes, config.max_stream_data_bytes) => result,
 		};
 		if let Err(error) = result
 		{
 			break Err(error);
 		}
+		// Control frames and StreamEnd should not sit in a buffered writer.
+		if should_flush
+		{
+			let result = tokio::select! {
+				_ = shutdown.changed() => break Ok(()),
+				result = writer.flush() => result,
+			};
+			if let Err(error) = result
+			{
+				break Err(error.into());
+			}
+		}
 	};
-
 	if let Err(error) = outcome
 	{
 		inner.event(RpcPeerEvent::ConnectionError(error.to_string()));

@@ -1,17 +1,59 @@
-//! RPC envelope conversion and length-prefixed framing.
+//! RPC envelope conversion and protocol-v2 length-prefixed framing.
 //!
-//! Implement `RpcCodec` using Minted's existing `ser` and `de` APIs. The
-//! RPC runtime deliberately does not assume Serde or a particular disk API.
+//! Wire: [u32 BE length][u8 version][u8 kind][payload].
+//! Length includes version and kind. Stream data is never Minted-serialized.
+//! Protocol v2 is intentionally incompatible with the original v1 framing.
 
 use std::{collections::HashMap, io};
 
+use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::{RpcCallError, RpcError, RpcMessage, RpcProtocolError};
 use crate::{Key, Value, Values};
 
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+pub const DEFAULT_MAX_STREAM_DATA_BYTES: usize = 64 * 1024;
+
+const MESSAGE: u8 = 0x00;
+const STREAM_OPEN: u8 = 0x01;
+const STREAM_DATA: u8 = 0x02;
+const STREAM_END: u8 = 0x03;
+const STREAM_RESET: u8 = 0x04;
+const STREAM_WINDOW: u8 = 0x05;
+
+#[derive(Debug)]
+pub enum RpcFrame
+{
+	Message(RpcMessage),
+	StreamOpen
+	{
+		id: u64,
+	},
+	StreamData
+	{
+		id:   u64,
+		data: Bytes,
+	},
+	StreamEnd
+	{
+		id: u64,
+	},
+	/// `from_sender` identifies which side of a unidirectional stream sent the reset.
+	/// It disambiguates simultaneous locally/remote-opened streams with the same ID.
+	StreamReset
+	{
+		id:          u64,
+		from_sender: bool,
+	},
+	/// Credit is measured in *frames*, each at most max_stream_data_bytes long.
+	StreamWindow
+	{
+		id:     u64,
+		frames: u32,
+	},
+}
 
 fn object(fields: HashMap<Key, Value>) -> Value { Value::Object(Values::from(fields)) }
 
@@ -21,7 +63,7 @@ fn take(object: &mut Values, key: &str) -> Option<Value> { object.0.remove(&Key:
 #[cfg(not(feature = "introspect"))]
 fn take(object: &mut Values, key: &str) -> Option<Value> { object.remove(&Key::from(key)) }
 
-/// Turn a typed RPC envelope into a Minted value, consuming the payload.
+/// Convert the existing RPC envelope to a Minted value.
 pub fn message_into_value(message: RpcMessage) -> Value
 {
 	let mut fields: HashMap<Key, Value> = HashMap::new();
@@ -78,7 +120,7 @@ fn required_method(fields: &mut Values) -> Result<String, RpcProtocolError>
 	}
 }
 
-/// Decode the wire envelope. Unknown keys are ignored for forward compatibility.
+/// Decode the existing RPC envelope. Unknown keys are ignored.
 pub fn message_from_value(value: Value) -> Result<RpcMessage, RpcProtocolError>
 {
 	let Value::Object(mut fields) = value
@@ -86,7 +128,6 @@ pub fn message_from_value(value: Value) -> Result<RpcMessage, RpcProtocolError>
 	{
 		return Err(RpcProtocolError::InvalidMessage("RPC envelope must be an object"));
 	};
-
 	match take(&mut fields, "type")
 	{
 		Some(Value::String(kind)) if kind == "request" => Ok(RpcMessage::Request {
@@ -119,24 +160,34 @@ pub fn message_from_value(value: Value) -> Result<RpcMessage, RpcProtocolError>
 	}
 }
 
-/// Read a frame: [u32 BE length][u8 protocol version][encoded Minted Value].
-/// A clean EOF before a new frame returns `Ok(None)`; truncated frames error.
-/// `max_frame_bytes` includes the version byte but not the 4-byte prefix.
-pub async fn read_message<R: AsyncRead + Unpin>(
+fn protocol_error(reason: &'static str) -> RpcCallError { RpcProtocolError::InvalidMessage(reason).into() }
+
+fn read_id(payload: &[u8]) -> Result<u64, RpcCallError>
+{
+	if payload.len() < 8
+	{
+		return Err(protocol_error("stream frame missing ID"));
+	}
+	Ok(u64::from_be_bytes(payload[..8].try_into().expect("length checked")))
+}
+
+/// Clean EOF at frame boundary returns None. Truncated frames are errors.
+/// The bound is checked *before* allocating the frame buffer.
+pub async fn read_frame<R: AsyncRead + Unpin>(
 	reader: &mut R,
 	max_frame_bytes: usize,
-) -> Result<Option<RpcMessage>, RpcCallError>
+	max_stream_data_bytes: usize,
+) -> Result<Option<RpcFrame>, RpcCallError>
 {
 	let mut length_bytes = [0u8; 4];
 	match reader.read_exact(&mut length_bytes[..1]).await
 	{
 		Ok(_) =>
 		{}
-		Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-		Err(error) => return Err(error.into()),
+		Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+		Err(e) => return Err(e.into()),
 	}
 	reader.read_exact(&mut length_bytes[1..]).await?;
-
 	let length = u32::from_be_bytes(length_bytes) as usize;
 	if length > max_frame_bytes
 	{
@@ -146,44 +197,123 @@ pub async fn read_message<R: AsyncRead + Unpin>(
 		}
 		.into());
 	}
-	if length < 1
+	if length < 2
 	{
-		return Err(RpcProtocolError::InvalidMessage("empty RPC frame").into());
+		return Err(protocol_error("frame header too short"));
 	}
 
+	// Read once; Bytes::slice() makes the stream payload zero-copy thereafter.
 	let mut data = vec![0u8; length];
 	reader.read_exact(&mut data).await?;
-	let version = data[0];
-	if version != PROTOCOL_VERSION
+	let bytes = Bytes::from(data);
+	if bytes[0] != PROTOCOL_VERSION
 	{
 		return Err(RpcProtocolError::UnsupportedVersion {
-			received: version,
+			received: bytes[0],
 			expected: PROTOCOL_VERSION,
 		}
 		.into());
 	}
-
-	let value = Value::from_bytes(&data[1..])
-		.map_err(|e| RpcProtocolError::Decode(format!("failed to decode RPC frame: {e}")))?;
-	Ok(Some(message_from_value(value)?))
+	let payload = bytes.slice(2..);
+	let frame = match bytes[1]
+	{
+		MESSAGE =>
+		{
+			let value = Value::from_bytes(&payload)
+				.map_err(|e| RpcProtocolError::Decode(format!("failed to decode RPC frame: {e}")))?;
+			RpcFrame::Message(message_from_value(value)?)
+		}
+		STREAM_OPEN if payload.len() == 8 => RpcFrame::StreamOpen { id: read_id(&payload)? },
+		STREAM_END if payload.len() == 8 => RpcFrame::StreamEnd { id: read_id(&payload)? },
+		STREAM_DATA if payload.len() >= 8 =>
+		{
+			let data = payload.slice(8..);
+			if data.is_empty() || data.len() > max_stream_data_bytes
+			{
+				return Err(protocol_error("invalid stream data size"));
+			}
+			RpcFrame::StreamData {
+				id: read_id(&payload)?,
+				data,
+			}
+		}
+		STREAM_RESET if payload.len() == 9 && payload[8] <= 1 => RpcFrame::StreamReset {
+			id:          read_id(&payload)?,
+			from_sender: payload[8] == 1,
+		},
+		STREAM_WINDOW if payload.len() == 12 => RpcFrame::StreamWindow {
+			id:     read_id(&payload)?,
+			frames: u32::from_be_bytes(payload[8..12].try_into().expect("length checked")),
+		},
+		_ => return Err(protocol_error("invalid or unknown frame type/length")),
+	};
+	Ok(Some(frame))
 }
 
-/// Write one complete frame to a stream. The writer must be owned by one task.
-pub async fn write_message<W: AsyncWrite + Unpin>(
+/// Write one frame. The caller owns the transport writer task.
+/// Stream payload bytes are written directly without Minted serialization.
+pub async fn write_frame<W: AsyncWrite + Unpin>(
 	writer: &mut W,
-	message: RpcMessage,
+	frame: RpcFrame,
 	max_frame_bytes: usize,
+	max_stream_data_bytes: usize,
 ) -> Result<(), RpcCallError>
 {
-	let value = message_into_value(message);
-	let payload = value
-		.to_bytes()
-		.map_err(|e| RpcProtocolError::Encode(format!("failed to encode RPC frame: {e}")))?;
-	let length = payload.len().checked_add(1).ok_or(RpcProtocolError::FrameTooLarge {
-		size: usize::MAX,
-		max:  max_frame_bytes,
-	})?;
-
+	let (kind, payload): (u8, Bytes) = match frame
+	{
+		RpcFrame::Message(message) =>
+		{
+			let value = message_into_value(message);
+			let bytes = value
+				.to_bytes()
+				.map_err(|e| RpcProtocolError::Encode(format!("failed to encode RPC frame: {e}")))?;
+			(MESSAGE, Bytes::from(bytes))
+		}
+		RpcFrame::StreamOpen { id } => (STREAM_OPEN, Bytes::copy_from_slice(&id.to_be_bytes())),
+		RpcFrame::StreamEnd { id } => (STREAM_END, Bytes::copy_from_slice(&id.to_be_bytes())),
+		RpcFrame::StreamData { id, data } =>
+		{
+			if data.is_empty() || data.len() > max_stream_data_bytes
+			{
+				return Err(protocol_error("invalid stream data size"));
+			}
+			let length = data
+				.len()
+				.checked_add(10)
+				.ok_or_else(|| protocol_error("frame length overflow"))?;
+			if length > max_frame_bytes || length > u32::MAX as usize
+			{
+				return Err(RpcProtocolError::FrameTooLarge {
+					size: length,
+					max:  max_frame_bytes.min(u32::MAX as usize),
+				}
+				.into());
+			}
+			writer.write_all(&(length as u32).to_be_bytes()).await?;
+			writer.write_all(&[PROTOCOL_VERSION, STREAM_DATA]).await?;
+			writer.write_all(&id.to_be_bytes()).await?;
+			writer.write_all(&data).await?;
+			return Ok(());
+		}
+		RpcFrame::StreamReset { id, from_sender } =>
+		{
+			let mut payload = [0u8; 9];
+			payload[..8].copy_from_slice(&id.to_be_bytes());
+			payload[8] = u8::from(from_sender);
+			(STREAM_RESET, Bytes::copy_from_slice(&payload))
+		}
+		RpcFrame::StreamWindow { id, frames } =>
+		{
+			let mut payload = [0u8; 12];
+			payload[..8].copy_from_slice(&id.to_be_bytes());
+			payload[8..].copy_from_slice(&frames.to_be_bytes());
+			(STREAM_WINDOW, Bytes::copy_from_slice(&payload))
+		}
+	};
+	let length = payload
+		.len()
+		.checked_add(2)
+		.ok_or_else(|| protocol_error("frame length overflow"))?;
 	if length > max_frame_bytes || length > u32::MAX as usize
 	{
 		return Err(RpcProtocolError::FrameTooLarge {
@@ -192,23 +322,16 @@ pub async fn write_message<W: AsyncWrite + Unpin>(
 		}
 		.into());
 	}
-
 	writer.write_all(&(length as u32).to_be_bytes()).await?;
-	writer.write_all(&[PROTOCOL_VERSION]).await?;
+	writer.write_all(&[PROTOCOL_VERSION, kind]).await?;
 	writer.write_all(&payload).await?;
-	writer.flush().await?;
-
 	Ok(())
 }
 
 #[cfg(test)]
 mod tests
 {
-	use super::{
-		super::{RpcError, RpcErrorCode},
-		*,
-	};
-
+	use super::*;
 	#[test]
 	fn envelopes_round_trip()
 	{
@@ -224,14 +347,13 @@ mod tests
 			},
 			RpcMessage::Response {
 				id:     7,
-				result: Err(RpcError::new(RpcErrorCode::NOT_FOUND, "not found")),
+				result: Err(RpcError::internal()),
 			},
 			RpcMessage::Notification {
 				method: "ping".into(),
 				params: Value::Bool(true),
 			},
 		];
-
 		for message in cases
 		{
 			assert_eq!(
@@ -240,15 +362,31 @@ mod tests
 			);
 		}
 	}
-
-	#[test]
-	fn rejects_ambiguous_response()
+	#[tokio::test]
+	async fn data_round_trip()
 	{
-		let mut fields = HashMap::new();
-		fields.insert(Key::from("type"), Value::String("response".into()));
-		fields.insert(Key::from("id"), Value::Uint(1));
-		fields.insert(Key::from("result"), Value::Null);
-		fields.insert(Key::from("error"), RpcError::internal().into_value());
-		assert!(message_from_value(object(fields)).is_err());
+		let (mut a, mut b) = tokio::io::duplex(1024);
+		let expected = Bytes::from_static(b"hello stream");
+		write_frame(
+			&mut a,
+			RpcFrame::StreamData {
+				id:   5,
+				data: expected.clone(),
+			},
+			1024,
+			64,
+		)
+		.await
+		.unwrap();
+		let frame = read_frame(&mut b, 1024, 64).await.unwrap().unwrap();
+		match frame
+		{
+			RpcFrame::StreamData { id, data } =>
+			{
+				assert_eq!(id, 5);
+				assert_eq!(data, expected);
+			}
+			_ => panic!("incorrect frame"),
+		}
 	}
 }

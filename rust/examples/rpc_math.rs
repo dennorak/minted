@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 #[derive(Serialize, Deserialize)]
-enum OtherMathRequestKind
+pub enum OtherMathRequestKind
 {
 	Add,
 	Subtract,
@@ -13,27 +13,35 @@ enum OtherMathRequestKind
 	Divide,
 }
 
-#[rpc(client, server, nested_under = "math")]
-async fn add(a: i32, b: i32) -> RpcResult<i32> { Ok(a + b) }
-
-#[rpc(client, server, nested_under = "math")]
-async fn other(kind: OtherMathRequestKind, a: i32, b: i32) -> RpcResult<i32>
+#[rpc(client, server, namespace = "math")]
+pub trait MathRpc
 {
-	match kind
+	async fn add(&self, a: i32, b: i32) -> RpcResult<i32>;
+	async fn other(&self, _ctx: &RpcContext, kind: OtherMathRequestKind, a: i32, b: i32) -> RpcResult<i32>;
+}
+
+impl MathRpc for ()
+{
+	async fn add(&self, a: i32, b: i32) -> RpcResult<i32> { Ok(a + b) }
+
+	async fn other(&self, _ctx: &RpcContext, kind: OtherMathRequestKind, a: i32, b: i32) -> RpcResult<i32>
 	{
-		OtherMathRequestKind::Add => Ok(a + b),
-		OtherMathRequestKind::Subtract => Ok(a - b),
-		OtherMathRequestKind::Multiply => Ok(a * b),
-		OtherMathRequestKind::Divide =>
+		match kind
 		{
-			if b == 0
+			OtherMathRequestKind::Add => Ok(a + b),
+			OtherMathRequestKind::Subtract => Ok(a - b),
+			OtherMathRequestKind::Multiply => Ok(a * b),
+			OtherMathRequestKind::Divide =>
 			{
-				// application error must be returned with a code >= 10000
-				Err(RpcError::application(10000, "Division by zero"))
-			}
-			else
-			{
-				Ok(a / b)
+				if b == 0
+				{
+					// application error must be returned with a code >= 10000
+					Err(RpcError::application(10000, "Division by zero"))
+				}
+				else
+				{
+					Ok(a / b)
+				}
 			}
 		}
 	}
@@ -89,12 +97,10 @@ where
 	R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
 	// Register the generated server handler.
-	let router = RpcRouter::<()>::new().route(add::register).route(other::register);
-	let dispatcher = Arc::new(RoutedDispatcher::new((), router));
-
+	let router = Arc::new(RpcRouter::new().service(Arc::new(()), math_rpc::register));
 	// Both endpoints are RpcPeers.
-	let left = RpcPeer::from_stream_with_dispatcher(left, dispatcher.clone());
-	let _right = RpcPeer::from_stream_with_dispatcher(right, dispatcher);
+	let left = RpcPeer::from_stream_with_dispatcher(left, router.clone());
+	let _right = RpcPeer::from_stream_with_dispatcher(right, router);
 
 	// Call the math method from the left peer.
 	let result = left.add(2, 3).await.expect("RPC call failed");

@@ -3,7 +3,7 @@ resolver = "3"
 members = [".", "macros"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/dennorak/minted"
@@ -29,11 +29,12 @@ paste = "1.0.15"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "io-util", "sync", "time"], optional = true }
 async-trait = { version = "0.1.92", optional = true }
 tracing = { version = "0.1.44", optional = true }
+bytes = { version = "1.12.2", optional = true }
 
 [features]
 default = []
 introspect = ["minted-macros/introspect"]
-rpc = ["minted-macros/rpc", "dep:tokio", "dep:async-trait", "dep:tracing"]
+rpc = ["minted-macros/rpc", "dep:tokio", "dep:async-trait", "dep:tracing", "dep:bytes"]
 rpc-tcp = ["rpc", "tokio/net"]
 
 [dev-dependencies]

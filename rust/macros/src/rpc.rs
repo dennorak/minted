@@ -1,267 +1,207 @@
-//! Per-function Minted RPC attribute macro.
+#![allow(clippy::option_if_let_else, reason = "darling (lol)")]
+//! Trait-based Minted RPC attribute macro.
 //!
 //! ```ignore
-//! #[rpc(server, client, nested_under = "player", name = "get")]
-//! pub async fn get_player(state: &GameState, id: u64) -> RpcResult<Player> {
-//!     state.get_player(id).await
+//! #[rpc(server, client, namespace = "player")]
+//! pub trait PlayerApi {
+//!     #[rpc(name = "get", aliases("fetch"))]
+//!     async fn get_player(&self, id: u64) -> RpcResult<Player>;
+//!
+//!     #[rpc(notification)]
+//!     async fn ping(&self, ctx: &RpcContext, nonce: u64) -> RpcResult<()>;
 //! }
+//!
+//! impl PlayerApi for GameState {
+//!     async fn get_player(&self, id: u64) -> RpcResult<Player> { /* ... */ }
+//!     async fn ping(&self, ctx: &RpcContext, nonce: u64) -> RpcResult<()> { /* ... */ }
+//! }
+//!
+//! let service: std::sync::Arc<GameState> = /* ... */;
+//! player_api_rpc::register(&mut router, service); // router: RpcRouter
+//! use player_api_rpc::Client as _;
+//! let player = peer.get_player(id).await?;
 //! ```
 //!
-//! This generates a `GetPlayerRpcHandler`, `register_get_player_rpc`,
-//! `get_player_client`, and `get_player_context_client`, alongside the original
-//! function. The generated handlers implement the existing `RpcHandler<S>`.
+//! `#[rpc]` is applied to a trait and selected methods. The original trait is
+//! emitted with RPC methods expressed as `fn -> impl Future + Send`, so an
+//! ordinary `async fn` implementation works, while handler futures stay Send.
+//! Each registration takes an `Arc` of a service implementing the trait.
+//! The router is type-erased and can mix unrelated service types.
 
+use std::collections::HashSet;
+
+use darling::{FromMeta, ast::NestedMeta};
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
-use std::collections::HashSet;
 use syn::{
-	Expr, FnArg, GenericArgument, Ident, ItemFn, Lit, LitStr, Meta, Pat, PathArguments, ReturnType, Safety, Token,
-	Type, parse::Parser, punctuated::Punctuated,
+	Attribute, FnArg, GenericArgument, Ident, ItemTrait, LitStr, Meta, Pat, PathArguments, ReturnType, Safety,
+	TraitItem, TraitItemFn, Type, parse::Parser,
 };
 
 use crate::minted_path;
 
-#[derive(Default)]
-struct Options
+#[derive(Debug, Default, FromMeta)]
+struct TraitOptions
 {
-	client:       bool,
-	server:       bool,
-	notification: bool,
-	name:         Option<LitStr>,
-	nested_under: Option<LitStr>,
-	separator:    Option<LitStr>,
-	client_name:  Option<Ident>,
-	aliases:      Vec<LitStr>,
+	#[darling(default)]
+	client:              bool,
+	#[darling(default)]
+	server:              bool,
+	namespace:           Option<LitStr>,
+	namespace_separator: Option<LitStr>,
 }
 
-fn string_literal(expr: &Expr, option: &str) -> syn::Result<LitStr>
-{
-	match expr
-	{
-		Expr::Lit(syn::ExprLit {
-			lit: Lit::Str(value), ..
-		}) => Ok(value.clone()),
-
-		_ => Err(syn::Error::new_spanned(
-			expr,
-			format!("`{option}` expects a string literal"),
-		)),
-	}
-}
-
-fn set_once(target: &mut Option<LitStr>, value: LitStr, name: &str) -> syn::Result<()>
-{
-	if target.is_some()
-	{
-		return Err(syn::Error::new_spanned(value, format!("duplicate `{name}`")));
-	}
-
-	*target = Some(value);
-
-	Ok(())
-}
-
-impl Options
+impl TraitOptions
 {
 	fn parse(attrs: TokenStream2) -> syn::Result<Self>
 	{
-		let metas = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(attrs)?;
-		let mut options = Self::default();
-		let mut aliases_defined = false;
-
-		for meta in metas
+		let metas = NestedMeta::parse_meta_list(attrs).map_err(|err| syn::Error::new(err.span(), err.to_string()))?;
+		let mut options = Self::from_list(&metas).map_err(|err| syn::Error::new(err.span(), err.to_string()))?;
+		if !options.client && !options.server
 		{
-			match meta
-			{
-				Meta::Path(path) if path.is_ident("server") =>
-				{
-					if options.server
-					{
-						return Err(syn::Error::new_spanned(path, "duplicate `server`"));
-					}
-					options.server = true;
-				}
-
-				Meta::Path(path) if path.is_ident("client") =>
-				{
-					if options.client
-					{
-						return Err(syn::Error::new_spanned(path, "duplicate `client`"));
-					}
-					options.client = true;
-				}
-
-				Meta::Path(path) if path.is_ident("notification") =>
-				{
-					if options.notification
-					{
-						return Err(syn::Error::new_spanned(path, "duplicate `notification`"));
-					}
-					options.notification = true;
-				}
-
-				Meta::NameValue(nv) if nv.path.is_ident("name") =>
-				{
-					let name = string_literal(&nv.value, "name")?;
-					set_once(&mut options.name, name, "name")?;
-				}
-
-				Meta::NameValue(nv) if nv.path.is_ident("nested_under") || nv.path.is_ident("namespace") =>
-				{
-					let namespace = string_literal(&nv.value, "nested_under")?;
-					set_once(&mut options.nested_under, namespace, "nested_under/namespace")?;
-				}
-
-				Meta::NameValue(nv) if nv.path.is_ident("namespace_separator") =>
-				{
-					let separator = string_literal(&nv.value, "namespace_separator")?;
-					set_once(&mut options.separator, separator, "namespace_separator")?;
-				}
-
-				Meta::NameValue(nv) if nv.path.is_ident("client_name") =>
-				{
-					if options.client_name.is_some()
-					{
-						return Err(syn::Error::new_spanned(nv, "duplicate `client_name`"));
-					}
-
-					let name = string_literal(&nv.value, "client_name")?;
-
-					options.client_name =
-						Some(syn::parse_str(&name.value()).map_err(|error| syn::Error::new_spanned(&name, error))?);
-				}
-
-				Meta::List(list) if list.path.is_ident("aliases") =>
-				{
-					if aliases_defined
-					{
-						return Err(syn::Error::new_spanned(list, "duplicate `aliases`"));
-					}
-
-					aliases_defined = true;
-
-					options.aliases = Punctuated::<LitStr, Token![,]>::parse_terminated
-						.parse2(list.tokens)?
-						.into_iter()
-						.collect();
-				}
-
-				Meta::NameValue(nv) if nv.path.is_ident("aliases") =>
-				{
-					if aliases_defined
-					{
-						return Err(syn::Error::new_spanned(nv, "duplicate `aliases`"));
-					}
-
-					aliases_defined = true;
-
-					let Expr::Array(array) = &nv.value
-					else
-					{
-						return Err(syn::Error::new_spanned(
-							&nv.value,
-							"`aliases` expects a string array or aliases(\"...\")",
-						));
-					};
-
-					options.aliases = array
-						.elems
-						.iter()
-						.map(|expr| string_literal(expr, "aliases"))
-						.collect::<syn::Result<_>>()?;
-				}
-
-				other =>
-				{
-					return Err(syn::Error::new_spanned(
-						other,
-						"unsupported RPC attribute (expected `server`, `client`, `notification`, `name`, `nested_under`, `namespace`, `namespace_separator`, `client_name`, or `aliases`)",
-					));
-				}
-			}
-		}
-
-		if !options.server && !options.client
-		{
-			options.server = true;
 			options.client = true;
+			options.server = true;
 		}
-
-		if !options.client &&
-			let Some(name) = &options.client_name
-		{
-			return Err(syn::Error::new_spanned(name, "`client_name` requires `client`"));
-		}
-
-		if !options.server && !options.aliases.is_empty()
-		{
-			return Err(syn::Error::new_spanned(
-				&options.aliases[0],
-				"`aliases` requires `server`",
-			));
-		}
-
 		Ok(options)
 	}
 
-	fn wire_names(&self, function: &Ident) -> syn::Result<(LitStr, Vec<LitStr>)>
+	fn separator(&self) -> syn::Result<String>
 	{
-		let separator = self.separator.as_ref().map_or_else(|| ".".into(), LitStr::value);
-		if separator.is_empty()
+		let sep = self
+			.namespace_separator
+			.as_ref()
+			.map_or_else(|| ".".to_owned(), LitStr::value);
+		if sep.is_empty()
 		{
 			return Err(syn::Error::new(
 				Span::call_site(),
 				"`namespace_separator` cannot be empty",
 			));
 		}
+		Ok(sep)
+	}
 
-		let leaf = self.name.as_ref().map_or_else(
-			|| function.to_string().trim_start_matches("r#").to_owned(),
-			LitStr::value,
-		);
-		if leaf.is_empty()
-		{
-			return Err(syn::Error::new_spanned(function, "RPC method name cannot be empty"));
-		}
-
-		let namespace = self.nested_under.as_ref().map_or_default(LitStr::value);
+	fn wire_names(&self, method: &Ident, options: &MethodOptions) -> syn::Result<(LitStr, Vec<LitStr>)>
+	{
+		let sep = self.separator()?;
+		let namespace = self.namespace.as_ref().map_or_default(LitStr::value);
 		let namespace = namespace
-			.trim_start_matches(separator.as_str())
-			.trim_end_matches(separator.as_str());
-
-		let qualify = |name: &str| {
+			.trim_start_matches(sep.as_str())
+			.trim_end_matches(sep.as_str());
+		let qualify = |leaf: &str| -> String {
 			if namespace.is_empty()
 			{
-				name.to_owned()
+				leaf.to_owned()
 			}
 			else
 			{
-				format!("{namespace}{separator}{name}")
+				format!("{namespace}{sep}{leaf}")
 			}
 		};
 
-		let name = LitStr::new(&qualify(&leaf), Span::call_site());
-		let mut names = HashSet::from([name.value()]);
-
+		let leaf = options
+			.name
+			.as_ref()
+			.map_or_else(|| method.to_string().trim_start_matches("r#").to_owned(), LitStr::value);
+		if leaf.is_empty()
+		{
+			return Err(syn::Error::new_spanned(method, "RPC method name cannot be empty"));
+		}
+		let primary = LitStr::new(&qualify(&leaf), method.span());
+		let mut known = HashSet::from([primary.value()]);
 		let mut aliases = Vec::new();
-		for alias in &self.aliases
+		for alias in &options.aliases
 		{
 			if alias.value().is_empty()
 			{
 				return Err(syn::Error::new_spanned(alias, "RPC alias cannot be empty"));
 			}
-
 			let full = qualify(&alias.value());
-			if !names.insert(full.clone())
+			if !known.insert(full.clone())
 			{
 				return Err(syn::Error::new_spanned(alias, "duplicate RPC name or alias"));
 			}
-
 			aliases.push(LitStr::new(&full, alias.span()));
 		}
+		Ok((primary, aliases))
+	}
+}
 
-		Ok((name, aliases))
+#[derive(Debug, Default, FromMeta)]
+struct MethodOptions
+{
+	name:         Option<LitStr>,
+	#[darling(default)]
+	notification: bool,
+	#[darling(default, with = parse_aliases)]
+	aliases:      Vec<LitStr>,
+	#[darling(with = parse_client_name)]
+	client_name:  Option<Ident>,
+	#[darling(default)]
+	exclude:      bool,
+}
+
+impl MethodOptions
+{
+	fn parse(attr: &Attribute) -> syn::Result<Self>
+	{
+		let metas = match &attr.meta
+		{
+			Meta::Path(_) => Vec::new(),
+			Meta::List(list) => NestedMeta::parse_meta_list(list.tokens.clone())
+				.map_err(|err| syn::Error::new(err.span(), err.to_string()))?,
+			Meta::NameValue(_) =>
+			{
+				return Err(syn::Error::new_spanned(attr, "expected `#[rpc(...)]`"));
+			}
+		};
+		Self::from_list(&metas).map_err(|err| syn::Error::new(err.span(), err.to_string()))
+	}
+}
+
+fn parse_client_name(meta: &Meta) -> darling::Result<Option<Ident>>
+{
+	let name = LitStr::from_meta(meta)?;
+	let ident = syn::parse_str::<Ident>(&name.value())
+		.map_err(|err| darling::Error::custom(err.to_string()).with_span(&name))?;
+	Ok(Some(ident))
+}
+
+fn parse_aliases(meta: &Meta) -> darling::Result<Vec<LitStr>>
+{
+	match meta
+	{
+		Meta::List(list) =>
+		{
+			let aliases = syn::punctuated::Punctuated::<LitStr, syn::Token![,]>::parse_terminated
+				.parse2(list.tokens.clone())
+				.map_err(|err| darling::Error::custom(err.to_string()).with_span(list))?;
+			Ok(aliases.into_iter().collect())
+		}
+		Meta::NameValue(value) =>
+		{
+			let syn::Expr::Array(array) = &value.value
+			else
+			{
+				return Err(
+					darling::Error::custom("`aliases` expects a string array or aliases(\"...\")")
+						.with_span(&value.value),
+				);
+			};
+			array
+				.elems
+				.iter()
+				.map(|expr| match expr
+				{
+					syn::Expr::Lit(syn::ExprLit {
+						lit: syn::Lit::Str(s), ..
+					}) => Ok(s.clone()),
+					_ => Err(darling::Error::custom("`aliases` expects string literals").with_span(expr)),
+				})
+				.collect()
+		}
+		_ => Err(darling::Error::unsupported_format("aliases")),
 	}
 }
 
@@ -272,34 +212,11 @@ struct Parameter
 	ty:   Type,
 }
 
-#[derive(Clone, Copy)]
-enum Injected
-{
-	Context,
-	State,
-}
-
 struct Analyzed
 {
-	injected:    Vec<Injected>,
-	state_type:  Option<Type>,
+	context:     bool,
 	params:      Vec<Parameter>,
 	result_type: Type,
-}
-
-fn type_is(ty: &Type, name: &str) -> bool
-{
-	matches!(ty, Type::Path(path) if path.path.segments.last().is_some_and(|seg| seg.ident == name))
-}
-
-fn shared_ref(ty: &Type) -> Option<&Type>
-{
-	match ty
-	{
-		Type::Reference(reference) if reference.mutability.is_none() => Some(&reference.elem),
-
-		_ => None,
-	}
 }
 
 fn require_ident(pat: &Pat) -> syn::Result<Ident>
@@ -307,12 +224,25 @@ fn require_ident(pat: &Pat) -> syn::Result<Ident>
 	match pat
 	{
 		Pat::Ident(ident) if ident.by_ref.is_none() && ident.subpat.is_none() => Ok(ident.ident.clone()),
-
 		_ => Err(syn::Error::new_spanned(
 			pat,
 			"RPC parameters must be simple named arguments",
 		)),
 	}
+}
+
+fn shared_ref(ty: &Type) -> Option<&Type>
+{
+	match ty
+	{
+		Type::Reference(reference) if reference.mutability.is_none() => Some(&reference.elem),
+		_ => None,
+	}
+}
+
+fn type_is(ty: &Type, name: &str) -> bool
+{
+	matches!(ty, Type::Path(path) if path.path.segments.last().is_some_and(|seg| seg.ident == name))
 }
 
 fn result_type(return_type: &ReturnType) -> syn::Result<Type>
@@ -322,80 +252,85 @@ fn result_type(return_type: &ReturnType) -> syn::Result<Type>
 	{
 		return Err(syn::Error::new_spanned(
 			return_type,
-			"RPC functions must return `RpcResult<T>`",
+			"RPC methods must return `RpcResult<T>`",
 		));
 	};
-
 	let Type::Path(path) = full_type.as_ref()
 	else
 	{
 		return Err(syn::Error::new_spanned(full_type, "expected `RpcResult<T>`"));
 	};
-
 	let Some(segment) = path.path.segments.last()
 	else
 	{
 		return Err(syn::Error::new_spanned(full_type, "expected `RpcResult<T>`"));
 	};
-
 	if segment.ident != "RpcResult"
 	{
 		return Err(syn::Error::new_spanned(full_type, "expected `RpcResult<T>`"));
 	}
-
 	match &segment.arguments
 	{
 		PathArguments::None =>
 		{
 			let minted = minted_path();
-
 			Ok(syn::parse_quote!(#minted::Value))
 		}
-
-		PathArguments::AngleBracketed(arguments) if arguments.args.len() == 1 =>
+		PathArguments::AngleBracketed(args) if args.args.len() == 1 =>
 		{
-			if let GenericArgument::Type(ty) = arguments.args.first().expect("arguments.len() == 1")
+			if let GenericArgument::Type(ty) = args.args.first().expect("len checked")
 			{
 				Ok(ty.clone())
 			}
 			else
 			{
-				Err(syn::Error::new_spanned(arguments, "expected one result type"))
+				Err(syn::Error::new_spanned(args, "expected one result type"))
 			}
 		}
-
 		_ => Err(syn::Error::new_spanned(full_type, "expected `RpcResult<T>`")),
 	}
 }
 
-fn analyze(function: &ItemFn, options: &Options) -> syn::Result<Analyzed>
+fn analyze(method: &TraitItemFn, options: &MethodOptions) -> syn::Result<Analyzed>
 {
-	let sig = &function.sig;
-
+	let sig = &method.sig;
 	if sig.asyncness.is_none()
 	{
-		return Err(syn::Error::new_spanned(sig, "`#[rpc]` requires an async function"));
+		return Err(syn::Error::new_spanned(sig, "`#[rpc]` requires an async method"));
 	}
-
 	if sig.constness.is_some() ||
 		matches!(sig.safety, Safety::Unsafe(..)) ||
 		sig.abi.is_some() ||
 		sig.variadic.is_some()
 	{
-		return Err(syn::Error::new_spanned(sig, "unsupported RPC function qualifier"));
+		return Err(syn::Error::new_spanned(sig, "unsupported RPC method qualifier"));
 	}
-
 	if !sig.generics.params.is_empty() || sig.generics.where_clause.is_some()
 	{
 		return Err(syn::Error::new_spanned(
 			&sig.generics,
-			"generic RPC functions are unsupported",
+			"generic RPC methods are unsupported",
 		));
 	}
+	if method.default.is_some()
+	{
+		return Err(syn::Error::new_spanned(
+			method,
+			"RPC methods must not have default implementations",
+		));
+	}
+	let Some(FnArg::Receiver(receiver)) = sig.inputs.first()
+	else
+	{
+		return Err(syn::Error::new_spanned(sig, "RPC methods must have a `&self` receiver"));
+	};
+	if !matches!(receiver.kind, syn::ReceiverKind::Reference(_, None, None)) || receiver.mutability.is_some()
+	{
+		return Err(syn::Error::new_spanned(receiver, "RPC methods must take &self"));
+	}
 
-	let result_type = result_type(&sig.output)?;
-
-	if options.notification && !matches!(&result_type, Type::Tuple(tuple) if tuple.elems.is_empty())
+	let returned = result_type(&sig.output)?;
+	if options.notification && !matches!(&returned, Type::Tuple(tuple) if tuple.elems.is_empty())
 	{
 		return Err(syn::Error::new_spanned(
 			&sig.output,
@@ -403,71 +338,32 @@ fn analyze(function: &ItemFn, options: &Options) -> syn::Result<Analyzed>
 		));
 	}
 
-	let mut injected = Vec::new();
-	let mut state_type = None;
-	let mut params = Vec::new();
+	let mut context = false;
 	let mut seen_wire = false;
-	let mut seen_context = false;
-
-	for input in &sig.inputs
+	let mut params = Vec::new();
+	for input in sig.inputs.iter().skip(1)
 	{
-		let FnArg::Typed(typed) = input
+		let FnArg::Typed(arg) = input
 		else
 		{
-			return Err(syn::Error::new_spanned(
-				input,
-				"`#[rpc]` works on free functions, not methods",
-			));
+			return Err(syn::Error::new_spanned(input, "duplicate `self` receiver"));
 		};
-
-		let name = require_ident(&typed.pat)?;
-		let ty = (*typed.ty).clone();
-
-		if name == "ctx" || name == "context"
+		let name = require_ident(&arg.pat)?;
+		let ty = (*arg.ty).clone();
+		if shared_ref(&ty).is_some_and(|inner| type_is(inner, "RpcContext"))
 		{
-			if seen_wire || seen_context
+			if context || seen_wire
 			{
 				return Err(syn::Error::new_spanned(
 					name,
 					"a context parameter must appear once, before wire parameters",
 				));
 			}
-
-			if !shared_ref(&ty).is_some_and(|ty| type_is(ty, "RpcContext"))
-			{
-				return Err(syn::Error::new_spanned(
-					ty,
-					"`ctx`/`context` must have type `&RpcContext`",
-				));
-			}
-
-			injected.push(Injected::Context);
-			seen_context = true;
-		}
-		else if name == "state"
-		{
-			if seen_wire || state_type.is_some()
-			{
-				return Err(syn::Error::new_spanned(
-					name,
-					"a state parameter must appear once, before wire parameters",
-				));
-			}
-
-			let Some(inner) = shared_ref(&ty)
-			else
-			{
-				return Err(syn::Error::new_spanned(ty, "`state` must be `&StateType`"));
-			};
-
-			state_type = Some(inner.clone());
-
-			injected.push(Injected::State);
+			context = true;
 		}
 		else
 		{
 			seen_wire = true;
-
 			if matches!(ty, Type::Reference(_))
 			{
 				return Err(syn::Error::new_spanned(
@@ -475,7 +371,6 @@ fn analyze(function: &ItemFn, options: &Options) -> syn::Result<Analyzed>
 					"wire parameters must be owned types, not references",
 				));
 			}
-
 			if name.to_string().starts_with("__rpc_")
 			{
 				return Err(syn::Error::new_spanned(
@@ -483,22 +378,18 @@ fn analyze(function: &ItemFn, options: &Options) -> syn::Result<Analyzed>
 					"parameter names starting with `__rpc_` are reserved",
 				));
 			}
-
 			params.push(Parameter { name, ty });
 		}
 	}
-
 	Ok(Analyzed {
-		injected,
-		state_type,
+		context,
 		params,
-		result_type,
+		result_type: returned,
 	})
 }
 
-/// Rust syntax recognition, not semantic type resolution. Aliases of `Value`
-/// and nested types like `Vec<Value>` are treated as normal Serde wire types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Syntactic recognition; type aliases and deeply qualified paths use Serde.
+#[derive(Clone, Copy)]
 enum Conversion
 {
 	Value,
@@ -513,34 +404,26 @@ fn conversion(ty: &Type) -> Conversion
 	{
 		return Conversion::Unit;
 	}
-
 	let Type::Path(path) = ty
 	else
 	{
 		return Conversion::Serde;
 	};
-
 	if path.qself.is_some()
 	{
 		return Conversion::Serde;
 	}
-
 	let segments: Vec<_> = path.path.segments.iter().collect();
-
 	let last = match segments.as_slice()
 	{
 		[last] => last,
-
 		[prefix, last] if prefix.ident == "minted" || prefix.ident == "crate" => last,
-
 		_ => return Conversion::Serde,
 	};
-
 	if !matches!(last.arguments, PathArguments::None)
 	{
 		return Conversion::Serde;
 	}
-
 	if last.ident == "Value"
 	{
 		Conversion::Value
@@ -555,316 +438,441 @@ fn conversion(ty: &Type) -> Conversion
 	}
 }
 
-fn title_case(ident: &Ident) -> String
+fn title_case(name: &Ident) -> String
 {
-	let mut result = String::new();
+	name.to_string()
+		.trim_start_matches("r#")
+		.split('_')
+		.filter(|part| !part.is_empty())
+		.map(|part| {
+			let mut chars = part.chars();
+			let Some(first) = chars.next()
+			else
+			{
+				return String::new();
+			};
+			first.to_uppercase().chain(chars).collect::<String>()
+		})
+		.collect()
+}
 
-	for segment in ident.to_string().trim_start_matches("r#").split('_')
+fn snake_case(name: &Ident) -> String
+{
+	let source = name.to_string();
+	let chars: Vec<char> = source.trim_start_matches("r#").chars().collect();
+	let mut result = String::new();
+	for (i, &c) in chars.iter().enumerate()
 	{
-		let mut chars = segment.chars();
-		if let Some(first) = chars.next()
+		if c.is_uppercase() &&
+			i > 0 &&
+			chars[i - 1] != '_' &&
+			(chars[i - 1].is_lowercase() ||
+				chars[i - 1].is_numeric() ||
+				chars.get(i + 1).is_some_and(|next| next.is_lowercase()) && chars[i - 1].is_uppercase())
 		{
-			result.extend(first.to_uppercase());
-			result.extend(chars);
+			result.push('_');
 		}
+		result.extend(c.to_lowercase());
 	}
 	result
 }
 
-/// Entry point for the `#[proc_macro_attribute] rpc` function in lib.rs.
-pub fn derive(attrs: TokenStream, item: TokenStream) -> syn::Result<TokenStream2>
+fn cfg_attrs(attrs: &[Attribute]) -> Vec<&Attribute>
 {
-	let options = Options::parse(attrs.into())?;
-	let function = syn::parse::<ItemFn>(item)?;
-	expand(function, options)
-}
-
-fn expand(function: ItemFn, options: Options) -> syn::Result<TokenStream2>
-{
-	let info = analyze(&function, &options)?;
-	let minted = minted_path();
-	let original_name = &function.sig.ident;
-	let vis = &function.vis;
-	let (method_name, aliases) = options.wire_names(original_name)?;
-	let handler_name = format_ident!("{}RpcHandler", title_case(original_name));
-	let register_name = format_ident!("register_{}_rpc", original_name);
-	let client_name = options
-		.client_name
-		.clone()
-		.unwrap_or_else(|| format_ident!("{}_client", original_name));
-	let context_client_name = format_ident!("{}_context_client", original_name);
-	let state = info.state_type.as_ref();
-	let returned = &info.result_type;
-	let count = info.params.len();
-	let names: Vec<_> = info.params.iter().map(|param| &param.name).collect();
-	let types: Vec<_> = info.params.iter().map(|param| &param.ty).collect();
-
-	let args: Vec<_> = info
-		.injected
-		.iter()
-		.map(|item| match item
-		{
-			Injected::Context => quote!(__rpc_context),
-
-			Injected::State => quote!(__rpc_state),
-		})
-		.chain(names.iter().map(|name| quote!(#name)))
-		.collect();
-
-	let cfg_attrs: Vec<_> = function
-		.attrs
+	attrs
 		.iter()
 		.filter(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
-		.collect();
+		.collect()
+}
 
-	let decode_args: Vec<_> = names
-		.iter()
-		.zip(types.iter())
-		.enumerate()
-		.map(|(index, (name, ty))| {
-			let value = quote!(__rpc_args[#index].clone());
+/// Entry point for `#[proc_macro_attribute] pub fn rpc(...)` in lib.rs.
+pub fn derive(attrs: TokenStream, item: TokenStream) -> syn::Result<TokenStream2>
+{
+	let options = TraitOptions::parse(attrs.into())?;
+	expand(syn::parse::<ItemTrait>(item)?, options)
+}
 
-			let decode = match conversion(ty)
+fn expand(mut trait_item: ItemTrait, options: TraitOptions) -> syn::Result<TokenStream2>
+{
+	if !trait_item.generics.params.is_empty() || trait_item.generics.where_clause.is_some()
+	{
+		return Err(syn::Error::new_spanned(
+			&trait_item.generics,
+			"generic RPC traits are unsupported",
+		));
+	}
+
+	let minted = minted_path();
+	let trait_name = trait_item.ident.clone();
+	let module_name = format_ident!("{}", snake_case(&trait_name));
+	let visibility = &trait_item.vis;
+	let trait_cfg = cfg_attrs(&trait_item.attrs);
+
+	let mut server_handlers = Vec::<TokenStream2>::new();
+	let mut register_statements = Vec::<TokenStream2>::new();
+	let mut client_functions = Vec::<TokenStream2>::new();
+	let mut client_methods = Vec::<TokenStream2>::new();
+	let mut peer_impls = Vec::<TokenStream2>::new();
+	let mut context_impls = Vec::<TokenStream2>::new();
+	let mut wire_names = HashSet::new();
+	let mut generated_names = HashSet::new();
+	let mut handler_names = HashSet::new();
+	let mut method_count = 0usize;
+
+	for item in &mut trait_item.items
+	{
+		let TraitItem::Fn(method) = item
+		else
+		{
+			continue;
+		};
+		let mut rpc_attr = None;
+		let mut attrs = Vec::new();
+		for attr in std::mem::take(&mut method.attrs)
+		{
+			if attr.path().is_ident("rpc")
 			{
-				Conversion::Value => value,
-				Conversion::Values => quote! {
-					match #value {
-						#minted::Value::Object(fields) => fields,
-						_ => return Err(#minted::rpc::RpcError::invalid_params(
-							concat!("expected object for argument `", stringify!(#name), "`")
-						)),
-					}
-				},
+				if rpc_attr.is_some()
+				{
+					return Err(syn::Error::new_spanned(attr, "duplicate `#[rpc]` attribute"));
+				}
+				rpc_attr = Some(attr);
+			}
+			else
+			{
+				attrs.push(attr);
+			}
+		}
+		method.attrs = attrs;
+		let method_opts = match &rpc_attr
+		{
+			Some(attr) => MethodOptions::parse(attr)?,
+			None => MethodOptions::default(),
+		};
 
-				Conversion::Unit => quote! {
-					match #value {
-						#minted::Value::Null => (),
-						_ => return Err(#minted::rpc::RpcError::invalid_params(
-							concat!("expected null for argument `", stringify!(#name), "`")
-						)),
-					}
-				},
+		if method_opts.exclude
+		{
+			if method_opts.name.is_some() ||
+				method_opts.notification ||
+				!method_opts.aliases.is_empty() ||
+				method_opts.client_name.is_some()
+			{
+				return Err(syn::Error::new_spanned(
+					&method.sig,
+					"`exclude` cannot be combined with other RPC options",
+				));
+			}
 
+			continue;
+		}
+
+		method_count += 1;
+		let info = analyze(method, &method_opts)?;
+		if !options.server && !method_opts.aliases.is_empty()
+		{
+			return Err(syn::Error::new_spanned(&rpc_attr, "`aliases` requires `server`"));
+		}
+		if !options.client && method_opts.client_name.is_some()
+		{
+			return Err(syn::Error::new_spanned(&rpc_attr, "`client_name` requires `client`"));
+		}
+
+		let method_name = method.sig.ident.clone();
+		let (wire_name, aliases) = options.wire_names(&method_name, &method_opts)?;
+		for wire in std::iter::once(&wire_name).chain(aliases.iter())
+		{
+			if !wire_names.insert(wire.value())
+			{
+				return Err(syn::Error::new_spanned(
+					wire,
+					format!("duplicate RPC method name or alias `{}`", wire.value()),
+				));
+			}
+		}
+		let handler_name = format_ident!("{}RpcHandler", title_case(&method_name));
+		if options.server && !handler_names.insert(handler_name.to_string())
+		{
+			return Err(syn::Error::new_spanned(
+				&method_name,
+				"two RPC methods would generate the same handler type",
+			));
+		}
+		let client_name = method_opts
+			.client_name
+			.clone()
+			.unwrap_or_else(|| format_ident!("{}_client", method_name));
+		let context_client_name = format_ident!("{}_context_client", method_name);
+		let mcfg = cfg_attrs(&method.attrs);
+		let returned = &info.result_type;
+		let count = info.params.len();
+		let names: Vec<_> = info.params.iter().map(|param| &param.name).collect();
+		let types: Vec<_> = info.params.iter().map(|param| &param.ty).collect();
+		let server_args: Vec<_> = std::iter::once(quote!(__rpc_context))
+			.filter(|_| info.context)
+			.chain(names.iter().map(|name| quote!(#name)))
+			.collect();
+
+		// Replace the public async method declaration with a Send-returning RPITIT
+		// signature. Users still implement it with ordinary `async fn` syntax.
+		let full_return = match &method.sig.output
+		{
+			ReturnType::Type(_, full) => full.as_ref().clone(),
+			ReturnType::Default => unreachable!("validated by analyze"),
+		};
+		method.sig.asyncness = None;
+		method.sig.output = syn::parse_quote!(
+			-> impl ::core::future::Future<Output = #full_return> + ::core::marker::Send
+		);
+
+		let decode_args: Vec<_> = names
+			.iter()
+			.zip(types.iter())
+			.enumerate()
+			.map(|(index, (name, ty))| {
+				let value = quote!(__rpc_args[#index].clone());
+				let decoded = match conversion(ty)
+				{
+					Conversion::Value => value,
+					Conversion::Values => quote! {
+						match #value {
+							#minted::Value::Object(fields) => fields,
+							_ => return Err(#minted::rpc::RpcError::invalid_params(
+								concat!("expected object for argument `", stringify!(#name), "`")
+							)),
+						}
+					},
+					Conversion::Unit => quote! {
+						match #value {
+							#minted::Value::Null => (),
+							_ => return Err(#minted::rpc::RpcError::invalid_params(
+								concat!("expected null for argument `", stringify!(#name), "`")
+							)),
+						}
+					},
+					Conversion::Serde => quote! {
+						#minted::from_value(#value).map_err(|error| {
+							#minted::rpc::RpcError::invalid_params(format!(
+								"invalid argument `{}`: {}", stringify!(#name), error
+							))
+						})?
+					},
+				};
+				quote!(let #name: #ty = #decoded;)
+			})
+			.collect();
+
+		let encode_args: Vec<_> = names
+			.iter()
+			.zip(types.iter())
+			.map(|(name, ty)| match conversion(ty)
+			{
+				Conversion::Value => quote!(#name),
+				Conversion::Values => quote!(#minted::Value::Object(#name)),
+				Conversion::Unit => quote!(#minted::Value::Null),
 				Conversion::Serde => quote! {
-					#minted::from_value(#value).map_err(|error| {
-						#minted::rpc::RpcError::invalid_params(format!(
-							"invalid argument `{}`: {}", stringify!(#name), error
-						))
+					#minted::to_value_named(&#name).map_err(|error| {
+						#minted::rpc::RpcCallError::Protocol(
+							#minted::rpc::RpcProtocolError::Encode(error.to_string())
+						)
 					})?
 				},
-			};
+			})
+			.collect();
 
-			quote! { let #name: #ty = #decode; }
-		})
-		.collect();
-
-	let encode_args: Vec<_> = names
-		.iter()
-		.zip(types.iter())
-		.map(|(name, ty)| match conversion(ty)
+		let encode_result = match conversion(returned)
 		{
-			Conversion::Value => quote!(#name),
-			Conversion::Values => quote!(#minted::Value::Object(#name)),
-			Conversion::Unit => quote!(#minted::Value::Null),
+			Conversion::Value => quote!(__rpc_result),
+			Conversion::Values => quote!(#minted::Value::Object(__rpc_result)),
+			Conversion::Unit => quote!({ let _ = __rpc_result; #minted::Value::Null }),
 			Conversion::Serde => quote! {
-				#minted::to_value_named(&#name).map_err(|error| {
-					#minted::rpc::RpcCallError::Protocol(
-						#minted::rpc::RpcProtocolError::Encode(error.to_string())
-					)
+				#minted::to_value_named(&__rpc_result).map_err(|_error| {
+					// Do not leak internal serialization details to remote peers.
+					#minted::rpc::RpcError::internal()
 				})?
 			},
-		})
-		.collect();
+		};
 
-	let encode_result = match conversion(returned)
-	{
-		Conversion::Value => quote!(__rpc_result),
-		Conversion::Values => quote!(#minted::Value::Object(__rpc_result)),
-		Conversion::Unit => quote!(#minted::Value::Null),
-		Conversion::Serde => quote! {
-			#minted::to_value_named(&__rpc_result).map_err(|_error| {
-				// Do not leak internal serialization state to remote callers.
-				#minted::rpc::RpcError::internal()
-			})?
-		},
-	};
-
-	let decode_result = match conversion(returned)
-	{
-		Conversion::Value => quote!(Ok(__rpc_reply)),
-		Conversion::Values => quote! {
-			match __rpc_reply {
-				#minted::Value::Object(fields) => Ok(fields),
-				_ => Err(#minted::rpc::RpcCallError::Protocol(
-					#minted::rpc::RpcProtocolError::Decode(
-						format!("expected object in response to `{}`", #method_name)
-					)
-				)),
-			}
-		},
-
-		Conversion::Unit => quote! {
-			match __rpc_reply {
-				#minted::Value::Null => Ok(()),
-				_ => Err(#minted::rpc::RpcCallError::Protocol(
-					#minted::rpc::RpcProtocolError::Decode(
-						format!("expected null in response to `{}`", #method_name)
-					)
-				)),
-			}
-		},
-
-		Conversion::Serde => quote! {
-			#minted::from_value(__rpc_reply).map_err(|error| {
-				#minted::rpc::RpcCallError::Protocol(
-					#minted::rpc::RpcProtocolError::Decode(format!(
-						"invalid reply from `{}`: {}", #method_name, error
-					))
-				)
-			})
-		},
-	};
-
-	// Stateless functions can be registered in any RpcRouter<S>.
-	let (impl_generics, handler_state, register_generics) = state.map_or_else(
-		|| {
-			(
-				quote!(<__RpcState: Send + Sync + 'static>),
-				quote!(__RpcState),
-				quote!(<__RpcState: Send + Sync + 'static>),
-			)
-		},
-		|state| (quote!(), quote!(#state), quote!()),
-	);
-
-	let server = if options.server
-	{
-		quote! {
-			#(#cfg_attrs)*
-			#[doc = "Generated server handler for this RPC function."]
-			#vis struct #handler_name {
-				name: &'static str,
-			}
-
-			#(#cfg_attrs)*
-			impl ::core::default::Default for #handler_name {
-				fn default() -> Self {
-					Self { name: #method_name }
+		let decode_result = match conversion(returned)
+		{
+			Conversion::Value => quote!(Ok(__rpc_reply)),
+			Conversion::Values => quote! {
+				match __rpc_reply {
+					#minted::Value::Object(fields) => Ok(fields),
+					_ => Err(#minted::rpc::RpcCallError::Protocol(
+						#minted::rpc::RpcProtocolError::Decode(
+							format!("expected object in response to `{}`", #wire_name)
+						)
+					)),
 				}
-			}
+			},
+			Conversion::Unit => quote! {
+				match __rpc_reply {
+					#minted::Value::Null => Ok(()),
+					_ => Err(#minted::rpc::RpcCallError::Protocol(
+						#minted::rpc::RpcProtocolError::Decode(
+							format!("expected null in response to `{}`", #wire_name)
+						)
+					)),
+				}
+			},
+			Conversion::Serde => quote! {
+				#minted::from_value(__rpc_reply).map_err(|error| {
+					#minted::rpc::RpcCallError::Protocol(
+						#minted::rpc::RpcProtocolError::Decode(format!(
+							"invalid reply from `{}`: {}", #wire_name, error
+						))
+					)
+				})
+			},
+		};
 
-			#(#cfg_attrs)*
-			#[#minted::rpc::async_trait]
-			impl #impl_generics #minted::rpc::RpcHandler<#handler_state> for #handler_name {
-				fn name(&self) -> &'static str { self.name }
+		if options.server
+		{
+			server_handlers.push(quote! {
+				#(#mcfg)*
+				struct #handler_name<__RpcService> {
+					name: &'static str,
+					service: ::std::sync::Arc<__RpcService>,
+				}
 
-				async fn handle(
-					&self,
-					__rpc_context: &#minted::rpc::RpcContext,
-					__rpc_state: &#handler_state,
-					__rpc_params: &#minted::Value,
+				#(#mcfg)*
+				#[#minted::rpc::async_trait]
+				impl<__RpcService> #minted::rpc::RpcHandler for #handler_name<__RpcService>
+				where
+					__RpcService: super::#trait_name + ::core::marker::Send
+						+ ::core::marker::Sync + 'static,
+				{
+					fn name(&self) -> &'static str { self.name }
 
-				) -> #minted::rpc::RpcResult {
-					let #minted::Value::List(__rpc_args) = __rpc_params else {
-						return Err(#minted::rpc::RpcError::invalid_params(
-							"expected positional parameter list"
-						));
-					};
-
-					if __rpc_args.len() != #count {
-						return Err(#minted::rpc::RpcError::invalid_params(format!(
-							"expected {} arguments, received {}", #count, __rpc_args.len()
-						)));
+					async fn handle(
+						&self,
+						__rpc_context: &#minted::rpc::RpcContext,
+						__rpc_params: &#minted::Value,
+					) -> #minted::rpc::RpcResult {
+						let _ = __rpc_context;
+						let #minted::Value::List(__rpc_args) = __rpc_params else {
+							return Err(#minted::rpc::RpcError::invalid_params(
+								"expected positional parameter list"
+							));
+						};
+						if __rpc_args.len() != #count {
+							return Err(#minted::rpc::RpcError::invalid_params(format!(
+								"expected {} arguments, received {}", #count, __rpc_args.len()
+							)));
+						}
+						#(#decode_args)*
+						let __rpc_result = super::#trait_name::#method_name(
+							self.service.as_ref(), #(#server_args),*
+						).await?;
+						Ok(#encode_result)
 					}
+				}
+			});
+			register_statements.push(quote! {
+				#(#mcfg)*
+				{
+					__rpc_router.register(#handler_name {
+						name: #wire_name,
+						service: ::std::sync::Arc::clone(&__rpc_service),
+					});
+					#(__rpc_router.register(#handler_name {
+						name: #aliases,
+						service: ::std::sync::Arc::clone(&__rpc_service),
+					});)*
+				}
+			});
+		}
 
-					#(#decode_args)*
-
-					let __rpc_result = #original_name(#(#args),*).await?;
-					Ok(#encode_result)
+		if options.client
+		{
+			for generated in [&client_name, &context_client_name]
+			{
+				if !generated_names.insert(generated.to_string())
+				{
+					return Err(syn::Error::new_spanned(
+						generated,
+						"duplicate generated client function name",
+					));
 				}
 			}
-
-			#(#cfg_attrs)*
-			#[doc = "Registers the RPC method and its aliases."]
-			#vis fn #register_name #register_generics(
-				__rpc_router: &mut #minted::rpc::RpcRouter<#handler_state>,
-			) {
-				__rpc_router.register(#handler_name::default());
-				#(
-					__rpc_router.register(#handler_name { name: #aliases });
-				)*
+			let client_return = if method_opts.notification
+			{
+				quote!(#minted::rpc::RpcCallResult<()>)
 			}
+			else
+			{
+				quote!(#minted::rpc::RpcCallResult<#returned>)
+			};
+			let invoke = if method_opts.notification
+			{
+				quote!(__rpc_peer.notify(#wire_name, __rpc_params).await)
+			}
+			else
+			{
+				quote! {
+					let __rpc_reply = __rpc_peer.call(#wire_name, __rpc_params).await?;
+					#decode_result
+				}
+			};
+			client_functions.push(quote! {
+				#(#mcfg)*
+				pub async fn #client_name(
+					__rpc_peer: &#minted::rpc::RpcPeer,
+					#(#names: #types),*
+				) -> #client_return {
+					let __rpc_params = #minted::Value::List(::std::vec![#(#encode_args),*]);
+					#invoke
+				}
+
+				#(#mcfg)*
+				pub async fn #context_client_name(
+					__rpc_context: &#minted::rpc::RpcContext,
+					#(#names: #types),*
+				) -> #client_return {
+					let __rpc_peer = __rpc_context.peer()?;
+					#client_name(&__rpc_peer, #(#names),*).await
+				}
+			});
+			client_methods.push(quote! {
+				#(#mcfg)*
+				async fn #method_name(&self, #(#names: #types),*) -> #client_return;
+			});
+			peer_impls.push(quote! {
+				#(#mcfg)*
+				async fn #method_name(&self, #(#names: #types),*) -> #client_return {
+					#client_name(self, #(#names),*).await
+				}
+			});
+			context_impls.push(quote! {
+				#(#mcfg)*
+				async fn #method_name(&self, #(#names: #types),*) -> #client_return {
+					#context_client_name(self, #(#names),*).await
+				}
+			});
 		}
 	}
-	else
+
+	if method_count == 0
 	{
-		quote!()
-	};
-
-	let client = if options.client
-	{
-		let invoke = if options.notification
-		{
-			quote! {
-				__rpc_peer.notify(#method_name, __rpc_params).await
-			}
-		}
-		else
-		{
-			quote! {
-				let __rpc_reply = __rpc_peer.call(#method_name, __rpc_params).await?;
-				#decode_result
-			}
-		};
-
-		let return_type = if options.notification
-		{
-			quote!(#minted::rpc::RpcCallResult<()>)
-		}
-		else
-		{
-			quote!(#minted::rpc::RpcCallResult<#returned>)
-		};
-
-		quote! {
-			#(#cfg_attrs)*
-			#[doc = "Typed RPC call over a bidirectional `RpcPeer`."]
-			#vis async fn #client_name(
-				__rpc_peer: &#minted::rpc::RpcPeer,
-				#(#names: #types),*
-			) -> #return_type {
-				let __rpc_params = #minted::Value::List(::std::vec![#(#encode_args),*]);
-				#invoke
-			}
-
-			#(#cfg_attrs)*
-			#[doc = "Typed reverse RPC call from an incoming handler's `RpcContext`."]
-			#vis async fn #context_client_name(
-				__rpc_context: &#minted::rpc::RpcContext,
-				#(#names: #types),*
-			) -> #return_type {
-				let __rpc_peer = __rpc_context.peer()?;
-				#client_name(&__rpc_peer, #(#names),*).await
-			}
-		}
+		return Err(syn::Error::new_spanned(
+			&trait_name,
+			"RPC trait must contain at least one non-excluded RPC method",
+		));
 	}
-	else
-	{
-		quote!()
-	};
 
-	// A companion *module* can share a name with a free function in Rust:
-	// modules live in the type namespace; functions live in the value namespace.
-	// This keeps generated names discoverable without introducing a service
-	// struct for every single RPC method.
 	let register_api = if options.server
 	{
 		quote! {
-			/// Register this method (including its aliases) on a router.
-			pub fn register #register_generics(
-				router: &mut #minted::rpc::RpcRouter<#handler_state>,
-			) {
-				super::#register_name(router);
+			/// Register all RPC methods (including aliases) using the given service.
+			pub fn register<__RpcService>(
+				__rpc_router: &mut #minted::rpc::RpcRouter,
+				__rpc_service: ::std::sync::Arc<__RpcService>,
+			)
+			where
+				__RpcService: super::#trait_name + ::core::marker::Send
+					+ ::core::marker::Sync + 'static,
+			{
+				#(#register_statements)*
 			}
 		}
 	}
@@ -875,32 +883,19 @@ fn expand(function: ItemFn, options: Options) -> syn::Result<TokenStream2>
 
 	let client_api = if options.client
 	{
-		let client_return = if options.notification
-		{
-			quote!(#minted::rpc::RpcCallResult<()>)
-		}
-		else
-		{
-			quote!(#minted::rpc::RpcCallResult<#returned>)
-		};
-
 		quote! {
-			/// Typed calls for this RPC method on either kind of connection handle.
-			/// Import with `use path::to::method::Client as _;`.
+			/// Typed calls on an RpcPeer or RpcContext. Import this trait to
+			/// call RPCs using method syntax, e.g. `peer.get_player(id).await`.
+			#[allow(async_fn_in_trait)]
 			pub trait Client {
-				async fn #original_name(&self, #(#names: #types),*) -> #client_return;
+				#(#client_methods)*
 			}
 
 			impl Client for #minted::rpc::RpcPeer {
-				async fn #original_name(&self, #(#names: #types),*) -> #client_return {
-					super::#client_name(self, #(#names),*).await
-				}
+				#(#peer_impls)*
 			}
-
 			impl Client for #minted::rpc::RpcContext {
-				async fn #original_name(&self, #(#names: #types),*) -> #client_return {
-					super::#context_client_name(self, #(#names),*).await
-				}
+				#(#context_impls)*
 			}
 		}
 	}
@@ -909,212 +904,208 @@ fn expand(function: ItemFn, options: Options) -> syn::Result<TokenStream2>
 		quote!()
 	};
 
-	// `cfg` also needs to guard this module, not just the original and adapters.
-	let api = quote! {
-		#(#cfg_attrs)*
-		#vis mod #original_name {
+	let client_use = if options.client
+	{
+		quote!(pub use self::#module_name::Client as _;)
+	}
+	else
+	{
+		quote!()
+	};
+	Ok(quote! {
+		#trait_item
+
+		#(#trait_cfg)*
+		#visibility mod #module_name {
 			#[allow(unused_imports, reason = "generated code")]
 			use super::*;
 
+			#(#server_handlers)*
 			#register_api
+			#(#client_functions)*
 			#client_api
 		}
-		pub use #original_name::Client as _;
-	};
-
-	Ok(quote! { #function #server #client #api })
+		#client_use
+	})
 }
 
 #[cfg(test)]
 mod tests
 {
-
 	use super::*;
 
-	fn expand_source(attributes: TokenStream2, source: TokenStream2) -> syn::Result<TokenStream2>
+	fn expand_source(attrs: TokenStream2, source: TokenStream2) -> syn::Result<TokenStream2>
 	{
-		let options = Options::parse(attributes)?;
-		expand(syn::parse2::<ItemFn>(source)?, options)
+		expand(syn::parse2::<ItemTrait>(source)?, TraitOptions::parse(attrs)?)
 	}
 
 	#[test]
-
-	fn nested_names_aliases_and_separator()
-	{
-		let options = Options::parse(quote!(
-			server,
-			client,
-			nested_under = "game.player.",
-			name = "get",
-			aliases("fetch", "lookup")
-		))
-		.unwrap();
-
-		let (name, aliases) = options.wire_names(&format_ident!("get_player")).unwrap();
-
-		assert_eq!(name.value(), "game.player.get");
-		assert_eq!(aliases[0].value(), "game.player.fetch");
-		assert_eq!(aliases[1].value(), "game.player.lookup");
-
-		let options = Options::parse(quote!(
-			server,
-			nested_under = "game::player::",
-			namespace_separator = "::"
-		))
-		.unwrap();
-
-		assert_eq!(
-			options.wire_names(&format_ident!("ping")).unwrap().0.value(),
-			"game::player::ping"
-		);
-	}
-
-	#[test]
-
-	fn server_expansion_targets_real_router_signature()
+	fn server_uses_independent_service_implementer()
 	{
 		let tokens = expand_source(
-			quote!(server, nested_under = "player", name = "get", aliases("fetch")),
+			quote!(server, namespace = "player"),
 			quote! {
-
-				pub async fn get_player(
-
-					ctx: &RpcContext, state: &GameState, id: u64, raw: Value
-
-				) -> RpcResult<Value> {
-
-					let _ = (ctx, state, id);
-
-					Ok(raw)
-
+				pub trait PlayerApi {
+					#[rpc(name = "get", aliases("fetch"))]
+					async fn get_player(
+						&self, ctx: &RpcContext, id: u64, raw: Value
+					) -> RpcResult<Value>;
 				}
-
 			},
 		)
 		.unwrap();
-
 		let generated = tokens.to_string();
-
-		assert!(generated.contains("register_get_player_rpc"));
-		assert!(generated.contains("RpcHandler"));
 		assert!(generated.contains("player.get"));
 		assert!(generated.contains("player.fetch"));
-		assert!(generated.contains("__rpc_context"));
-		assert!(generated.contains("__rpc_state"));
+		assert!(generated.contains("trait PlayerApi"));
+		assert!(generated.contains("super :: PlayerApi :: get_player"));
+		assert!(generated.contains("RpcHandler"));
+		assert!(generated.contains("__RpcService"));
+		assert!(generated.contains("__rpc_service"));
+		assert!(generated.contains("service . as_ref ()"));
+		assert!(!generated.contains("RpcHandler < __RpcState >"));
 		assert!(!generated.contains("get_player_client"));
-
+		assert!(generated.contains("core :: future :: Future"));
+		assert!(generated.contains("core :: marker :: Send"));
 		syn::parse2::<syn::File>(tokens).unwrap();
 	}
 
 	#[test]
-
-	fn both_sides_use_minted_conversions_not_custom_trait()
-	{
-		let tokens = expand_source(
-			quote!(server, client, nested_under = "world"),
-			quote! {
-
-				async fn get_info(id: u64, input: Value) -> RpcResult<MyType> {
-
-					let _ = (id, input);
-
-					todo!()
-
-				}
-
-			},
-		)
-		.unwrap();
-
-		let generated = tokens.to_string();
-
-		assert!(generated.contains("to_value_named"));
-		assert!(generated.contains("from_value"));
-		assert!(!generated.contains("RpcValue"));
-		assert!(generated.contains("get_info_client"));
-		assert!(generated.contains("get_info_context_client"));
-
-		syn::parse2::<syn::File>(tokens).unwrap();
-	}
-
-	#[test]
-
-	fn notifications_only_send_one_way_messages()
-	{
-		let tokens = expand_source(
-			quote!(client, notification),
-			quote!(
-				async fn ping(id: u64) -> RpcResult<()>
-				{
-					let _ = id;
-
-					Ok(())
-				}
-			),
-		)
-		.unwrap();
-
-		assert!(tokens.to_string().contains("notify"));
-		assert!(!tokens.to_string().contains("register_ping_rpc"));
-
-		syn::parse2::<syn::File>(tokens).unwrap();
-	}
-
-	#[test]
-
-	fn companion_module_exposes_client_trait_and_registration()
+	fn client_generates_peer_and_context_methods()
 	{
 		let tokens = expand_source(
 			quote!(),
-			quote!(
-				pub async fn ping(value: String) -> RpcResult<String> { Ok(value) }
-			),
+			quote! {
+				pub trait MyApi {
+					#[rpc]
+					async fn foobar(&self, x: u8, y: String) -> RpcResult<bool>;
+					#[rpc(notification)]
+					async fn ping(&self, value: u64) -> RpcResult<()>;
+				}
+			},
 		)
 		.unwrap();
-
-		let source = tokens.to_string();
-
-		assert!(source.contains("mod ping"));
-		assert!(source.contains("trait Client"));
-		assert!(source.contains("super :: register_ping_rpc"));
-		assert!(source.contains("super :: ping_client"));
-		assert!(source.contains("super :: ping_context_client"));
-
+		let generated = tokens.to_string();
+		assert!(generated.contains("foobar_client"));
+		assert!(generated.contains("foobar_context_client"));
+		assert!(generated.contains("trait Client"));
+		assert!(generated.contains("RpcPeer"));
+		assert!(generated.contains("RpcContext"));
+		assert!(generated.contains("notify"));
+		assert!(generated.contains("to_value_named"));
+		assert!(generated.contains("from_value"));
 		syn::parse2::<syn::File>(tokens).unwrap();
 	}
 
 	#[test]
-
-	fn bad_signatures_are_rejected()
+	fn catches_bad_signatures()
 	{
-		assert!(
-			expand_source(
-				quote!(server),
-				quote!(
-					fn ping() -> RpcResult<()> { Ok(()) }
-				),
-			)
-			.is_err()
-		);
+		for source in [
+			quote!(
+				trait Api
+				{
+					async fn bad(x: u8) -> RpcResult<()>;
+				}
+			),
+			quote!(
+				trait Api
+				{
+					async fn bad(&mut self) -> RpcResult<()>;
+				}
+			),
+			quote!(
+				trait Api
+				{
+					fn bad(&self) -> RpcResult<()>;
+				}
+			),
+			quote!(
+				trait Api
+				{
+					async fn bad(&self, x: &str) -> RpcResult<()>;
+				}
+			),
+			quote!(
+				trait Api
+				{
+					#[rpc(notification)]
+					async fn bad(&self) -> RpcResult<u64>;
+				}
+			),
+			quote!(
+				trait Api
+				{
+					async fn bad<T>(&self, x: T) -> RpcResult<()>;
+				}
+			),
+			quote!(
+				trait Api
+				{
+					async fn bad(&self, x: u64, request: &RpcContext) -> RpcResult<()>;
+				}
+			),
+			quote!(
+				trait Api
+				{
+					async fn bad(&self, a: &RpcContext, b: &RpcContext) -> RpcResult<()>;
+				}
+			),
+		]
+		{
+			assert!(expand_source(quote!(), source).is_err());
+		}
+	}
 
-		assert!(
-			expand_source(
-				quote!(server),
-				quote!(
-					async fn ping(foo: &str) -> RpcResult<()> { Ok(()) }
-				),
-			)
-			.is_err()
-		);
+	#[test]
+	fn context_is_detected_by_type_and_not_parameter_name()
+	{
+		let tokens = expand_source(
+			quote!(server),
+			quote! {
+				trait Api {
+					async fn no_state(&self) -> RpcResult<()>;
+					async fn with_context(&self, request: &RpcContext, ctx: String) -> RpcResult<()>;
+				}
+			},
+		)
+		.unwrap();
+		let generated = tokens.to_string();
+		assert!(generated.contains("__rpc_context"));
+		assert!(generated.contains("let ctx : String"));
+		assert!(generated.contains("__rpc_service"));
+		syn::parse2::<syn::File>(tokens).unwrap();
+	}
 
-		assert!(
-			expand_source(
-				quote!(notification),
-				quote!(
-					async fn ping() -> RpcResult<u64> { Ok(0) }
-				),
-			)
-			.is_err()
-		);
+	#[test]
+	fn catches_wire_name_collisions()
+	{
+		let source = quote! {
+			trait Api {
+				#[rpc(name = "one", aliases("two"))]
+				async fn a(&self) -> RpcResult<()>;
+				#[rpc(name = "two")]
+				async fn b(&self) -> RpcResult<()>;
+			}
+		};
+		assert!(expand_source(quote!(), source).is_err());
+	}
+
+	#[test]
+	fn namespace_separator_and_client_only()
+	{
+		let tokens = expand_source(
+			quote!(client, namespace = "game::player::", namespace_separator = "::"),
+			quote! {
+				pub trait GameApi {
+					#[rpc(name = "get")]
+					async fn get_player(&self, x: u8) -> RpcResult<String>;
+				}
+			},
+		)
+		.unwrap();
+		let generated = tokens.to_string();
+		assert!(generated.contains("game::player::get"));
+		assert!(!generated.contains("RpcHandler"));
+		syn::parse2::<syn::File>(tokens).unwrap();
 	}
 }

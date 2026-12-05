@@ -10,8 +10,10 @@ mod codec;
 mod error;
 mod peer;
 mod router;
+mod stream;
 
 pub use router::*;
+pub use stream::*;
 
 pub use async_trait::async_trait;
 pub use minted_macros::rpc;

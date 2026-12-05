@@ -15,29 +15,29 @@ use async_trait::async_trait;
 use tokio::io::duplex;
 
 use super::{
-	RpcContext, RpcDispatcher, RpcError, RpcPeer, RpcResult,
-	router::{RoutedDispatcher, RpcHandler, RpcRouter},
+	RpcContext, RpcError, RpcPeer, RpcResult,
+	router::{RpcHandler, RpcRouter},
 };
 use crate::Value;
 
 struct Ping;
 
 #[async_trait]
-impl RpcHandler<()> for Ping
+impl RpcHandler for Ping
 {
 	fn name(&self) -> &'static str { "ping" }
 
-	async fn handle(&self, _: &RpcContext, _: &(), _: &Value) -> RpcResult { Ok(Value::String("pong".into())) }
+	async fn handle(&self, _: &RpcContext, _: &Value) -> RpcResult { Ok(Value::String("pong".into())) }
 }
 
 struct Callback;
 
 #[async_trait]
-impl RpcHandler<()> for Callback
+impl RpcHandler for Callback
 {
 	fn name(&self) -> &'static str { "callback" }
 
-	async fn handle(&self, context: &RpcContext, _: &(), _: &Value) -> RpcResult
+	async fn handle(&self, context: &RpcContext, _: &Value) -> RpcResult
 	{
 		// Requires the receiving peer to keep its read loop running while
 		// this handler waits for a response to the reverse call.
@@ -51,18 +51,16 @@ impl RpcHandler<()> for Callback
 struct Count(Arc<AtomicUsize>);
 
 #[async_trait]
-impl RpcHandler<()> for Count
+impl RpcHandler for Count
 {
 	fn name(&self) -> &'static str { "count" }
 
-	async fn handle(&self, _: &RpcContext, _: &(), _: &Value) -> RpcResult
+	async fn handle(&self, _: &RpcContext, _: &Value) -> RpcResult
 	{
 		self.0.fetch_add(1, Ordering::Relaxed);
 		Ok(Value::Null)
 	}
 }
-
-fn dispatcher(router: RpcRouter<()>) -> Arc<dyn RpcDispatcher> { Arc::new(RoutedDispatcher::new((), router)) }
 
 #[tokio::test]
 async fn nested_reverse_call_completes()
@@ -71,11 +69,11 @@ async fn nested_reverse_call_completes()
 
 	let mut left_router = RpcRouter::new();
 	left_router.register(Ping);
-	let left = RpcPeer::from_stream_with_dispatcher(left_stream, dispatcher(left_router));
+	let left = RpcPeer::from_stream_with_dispatcher(left_stream, Arc::new(left_router));
 
 	let mut right_router = RpcRouter::new();
 	right_router.register(Callback);
-	let right = RpcPeer::from_stream_with_dispatcher(right_stream, dispatcher(right_router));
+	let right = RpcPeer::from_stream_with_dispatcher(right_stream, Arc::new(right_router));
 
 	let value = tokio::time::timeout(Duration::from_secs(2), left.call("callback", Value::Null))
 		.await
@@ -95,8 +93,8 @@ async fn both_peers_can_use_the_same_request_id()
 	left_router.register(Ping);
 	let mut right_router = RpcRouter::new();
 	right_router.register(Ping);
-	let left = RpcPeer::from_stream_with_dispatcher(left_stream, dispatcher(left_router));
-	let right = RpcPeer::from_stream_with_dispatcher(right_stream, dispatcher(right_router));
+	let left = RpcPeer::from_stream_with_dispatcher(left_stream, Arc::new(left_router));
+	let right = RpcPeer::from_stream_with_dispatcher(right_stream, Arc::new(right_router));
 
 	let (a, b) = tokio::time::timeout(Duration::from_secs(2), async {
 		tokio::join!(left.call("ping", Value::Null), right.call("ping", Value::Null),)
@@ -118,7 +116,7 @@ async fn notification_is_dispatched_and_observable()
 	let count = Arc::new(AtomicUsize::new(0));
 	let mut router = RpcRouter::new();
 	router.register(Count(Arc::clone(&count)));
-	let right = RpcPeer::from_stream_with_dispatcher(right_stream, dispatcher(router));
+	let right = RpcPeer::from_stream_with_dispatcher(right_stream, Arc::new(router));
 	let mut received = right.subscribe_notifications();
 
 	left.notify("count", Value::Uint(3)).await.unwrap();
@@ -143,7 +141,15 @@ async fn notification_is_dispatched_and_observable()
 }
 
 #[crate::rpc::rpc(client, server)]
-async fn echo(value: String, times: u8) -> RpcResult<String> { Ok(value.repeat(times as usize)) }
+trait Echo
+{
+	async fn echo(&self, value: String, times: u8) -> RpcResult<String>;
+}
+
+impl Echo for ()
+{
+	async fn echo(&self, value: String, times: u8) -> RpcResult<String> { Ok(value.repeat(times as usize)) }
+}
 
 #[tokio::test]
 async fn generated_client_and_server_can_call_each_other()
@@ -153,12 +159,11 @@ async fn generated_client_and_server_can_call_each_other()
 	let (left_stream, right_stream) = duplex(4096);
 
 	// Register the generated server handler.
-	let router = RpcRouter::<()>::new().route(echo::register);
-	let dispatcher = Arc::new(RoutedDispatcher::new((), router));
+	let router = RpcRouter::new().service(Arc::new(()), echo::register);
 
-	// // Both endpoints are RpcPeers.
+	// Both endpoints are RpcPeers.
 	let left = RpcPeer::from_stream(left_stream);
-	let right = RpcPeer::from_stream_with_dispatcher(right_stream, dispatcher);
+	let right = RpcPeer::from_stream_with_router(right_stream, router);
 
 	// Call the generated typed client function.
 	let value = tokio::time::timeout(Duration::from_secs(2), left.echo("hi".to_string(), 3))
